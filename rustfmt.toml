@@ -1,0 +1,4 @@
+# Project rustfmt configuration (constitution: "Enforce rustfmt with project-wide defaults").
+# These are the standard stable defaults made explicit so CI (`cargo fmt --check`) is deterministic.
+edition = "2021"
+max_width = 100

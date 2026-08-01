@@ -1,0 +1,8 @@
+# Clippy configuration for zed-rest-client.
+# The constitution mandates `clippy -D warnings`; this file tunes lints that are
+# useful for a Zed extension and a WASM cdylib target.
+
+# Allow a slightly larger enum variant size variance for error types that carry
+# context strings; kept explicit to avoid noisy `large_enum_variant` warnings on
+# error enums.
+enum-variant-size-threshold = 256

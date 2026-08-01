@@ -1,0 +1,38 @@
+[package]
+name = "zed-rest-client"
+version = "0.1.0"
+edition = "2021"
+description = "Zed extension to execute HTTP requests from .http/.rest files"
+license = "MIT"
+authors = ["stefano"]
+publish = false
+
+# Zed extensions are loaded as a WebAssembly module.
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "zed_rest_client"
+path = "src/lib.rs"
+
+# Zed extension entry point is the crate root; main.rs is kept as a thin shim
+# for parity with the project structure documented in plan.md.
+
+[dependencies]
+# Zed extension API (provides the Extension trait, worktree/buffer/terminal access,
+# command dispatch, and the task/spawn primitives used to invoke external CLIs).
+zed_extension_api = "0.1"
+
+# Serialization for the parsed request/response data model.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+
+# Error handling per research.md.
+anyhow = "1.0"
+thiserror = "1.0"
+
+# NOTE: reqwest + tokio are intentionally NOT included in Phase 1.
+# Phase 1 delegates HTTP execution to an external tool (httpYac/kulala_cli) via
+# Zed's task system (see research.md "External HTTP Execution Tools" and the
+# transitional architecture note in plan.md). reqwest/tokio will be added in the
+# future native-execution phase. Pulling tokio (rt-multi-thread) into a WASM
+# cdylib would break the wasm32-wasi build used by Zed extensions.

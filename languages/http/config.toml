@@ -1,0 +1,14 @@
+# Zed language configuration for HTTP request files (.http / .rest)
+# Reference: https://zed.dev/docs/extensions/languages (schema to verify)
+name = "HTTP"
+grammar = "http"
+path_suffixes = ["http", "rest"]
+
+# Comments in .http files start with `#` or `//`.
+[comment]
+line = "#"
+block = { start = "/*", end = "*/" }
+
+# Indentation: HTTP files are not indentation-sensitive.
+[auto_indent]
+enabled = false

@@ -40,6 +40,12 @@ Tests MUST cover HTTP parsing, variable substitution, authentication flows, Open
 
 **Rationale**: Comprehensive scope ensures that all critical functionality is verified, from low-level parsing to high-level editor integration. This prevents bugs in any layer of the system.
 
+### Test-Driven Development (TDD) Mandate
+
+All production code changes — new features, bug fixes, and refactors — MUST follow the Red-Green-Refactor cycle: a failing test that specifies the intended behavior MUST be written and observed to fail BEFORE the production code is written or modified. The CI pipeline MUST reject any PR that adds or modifies production code without a corresponding failing-first test. Non-production artifacts (formatting configs, syntax highlight queries, extension manifests, documentation) are exempt from the test-first ordering requirement, though they remain subject to other quality gates.
+
+**Rationale**: Test-first development forces precise specification of behavior before implementation, producing verifiable, regression-resistant code. Enforcing the cycle in CI makes the mandate objective and auditable rather than aspirational, and it directly upholds the Zero-Compromise Quality principle. Red-Green-Refactor also keeps the 90% coverage threshold meaningful, because coverage is achieved by intent-driven tests rather than retrofitted ones.
+
 ## Documentation (Living Documentation)
 
 ### "Docs or it didn't happen" Policy
@@ -127,11 +133,12 @@ The CI pipeline (GitHub Actions) MUST implement **`google-release-please`** to:
 Before any Release PR is approved, CI MUST run:
 
 - Full test suite (including 90% coverage check)
+- TDD compliance check (no production code changes without a corresponding failing-first test)
 - `cargo clippy -- -D warnings`
 - `cargo fmt --check`
 - `cargo audit` (security dependency scan)
 
-**Rationale**: These checks ensure that releases meet quality and security standards. The 90% coverage requirement prevents regressions, and security scanning identifies vulnerabilities.
+**Rationale**: These checks ensure that releases meet quality and security standards. The 90% coverage requirement prevents regressions, TDD compliance guarantees intent-driven test coverage, and security scanning identifies vulnerabilities.
 
 ## Governance
 
@@ -147,4 +154,4 @@ All contributions MUST align with this constitution. Non-compliant code or proce
 
 **Rationale**: Compliance review ensures that the project maintains its standards and quality over time.
 
-**Version**: 1.0.0 | **Ratified**: 2026-07-26 | **Last Amended**: 2026-07-26
+**Version**: 1.0.1 | **Ratified**: 2026-07-26 | **Last Amended**: 2026-07-27

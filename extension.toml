@@ -1,0 +1,15 @@
+# Zed extension manifest
+# Reference: https://zed.dev/docs/extensions (schema verified at implementation time)
+id = "zed-rest-client"
+name = "Zed REST Client"
+version = "0.1.0"
+description = "Execute HTTP requests from .http/.rest files directly in Zed"
+authors = ["stefano"]
+
+[grammars.http]
+repository = "https://github.com/rest-nvim/tree-sitter-http"
+commit = "e061995f0caf2fa30f68fa1fdf2c08bcbd4629a8"
+
+[language_servers.kulala-ls]
+name = "Kulala LS"
+languages = ["HTTP"]

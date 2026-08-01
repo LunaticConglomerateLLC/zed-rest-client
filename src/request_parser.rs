@@ -1,0 +1,439 @@
+//! HTTP request parser module
+//!
+//! This module provides types and parsing logic for HTTP request blocks from `.http`/`.rest` files.
+//! It handles request parsing, cursor-to-request mapping, and validation.
+
+use crate::error_handler::RequestParseError;
+use std::collections::HashMap;
+
+/// Represents HTTP methods supported by the extension
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpMethod {
+    GET,
+    POST,
+    PUT,
+    DELETE,
+    PATCH,
+    HEAD,
+    OPTIONS,
+    Custom(String),
+}
+
+impl HttpMethod {
+    /// Parse HTTP method from string
+    pub fn parse(method: &str) -> Option<Self> {
+        match method.to_uppercase().as_str() {
+            "GET" => Some(HttpMethod::GET),
+            "POST" => Some(HttpMethod::POST),
+            "PUT" => Some(HttpMethod::PUT),
+            "DELETE" => Some(HttpMethod::DELETE),
+            "PATCH" => Some(HttpMethod::PATCH),
+            "HEAD" => Some(HttpMethod::HEAD),
+            "OPTIONS" => Some(HttpMethod::OPTIONS),
+            _ => None, // Invalid methods return None, not Custom
+        }
+    }
+}
+
+impl std::fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpMethod::GET => write!(f, "GET"),
+            HttpMethod::POST => write!(f, "POST"),
+            HttpMethod::PUT => write!(f, "PUT"),
+            HttpMethod::DELETE => write!(f, "DELETE"),
+            HttpMethod::PATCH => write!(f, "PATCH"),
+            HttpMethod::HEAD => write!(f, "HEAD"),
+            HttpMethod::OPTIONS => write!(f, "OPTIONS"),
+            HttpMethod::Custom(method) => write!(f, "{}", method),
+        }
+    }
+}
+
+/// Represents a cursor position in the editor
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorPosition {
+    /// Line number (0-indexed)
+    pub line: usize,
+    /// Column number (0-indexed)
+    pub column: usize,
+}
+
+impl CursorPosition {
+    /// Create a new cursor position
+    pub fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+}
+
+/// Represents a parsed HTTP request block from a `.http` or `.rest` file
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    /// HTTP method (GET, POST, PUT, DELETE, PATCH, etc.)
+    pub method: HttpMethod,
+    /// Complete request URL or path
+    pub url: String,
+    /// HTTP version (default: "HTTP/1.1")
+    pub http_version: String,
+    /// Request headers
+    pub headers: HashMap<String, String>,
+    /// Request body content
+    pub body: Option<String>,
+    /// Start and end line numbers in the source file
+    pub line_range: (usize, usize),
+    /// Optional request name from `@name` annotation
+    pub name: Option<String>,
+    /// Variables defined in the request block
+    pub variables: HashMap<String, String>,
+    /// Stable index assigned after parsing (0-based, assigned by parse_file())
+    pub file_number: usize,
+}
+
+/// Builder for constructing HttpRequest instances
+pub struct HttpRequestBuilder {
+    method: Option<HttpMethod>,
+    url: Option<String>,
+    http_version: Option<String>,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+    line_range: Option<(usize, usize)>,
+    name: Option<String>,
+    variables: HashMap<String, String>,
+    file_number: Option<usize>,
+}
+
+impl HttpRequestBuilder {
+    /// Create a new HttpRequest builder
+    pub fn new() -> Self {
+        Self {
+            method: None,
+            url: None,
+            http_version: Some("HTTP/1.1".to_string()),
+            headers: HashMap::new(),
+            body: None,
+            line_range: None,
+            name: None,
+            variables: HashMap::new(),
+            file_number: None,
+        }
+    }
+
+    /// Set the HTTP method
+    pub fn method(mut self, method: HttpMethod) -> Self {
+        self.method = Some(method);
+        self
+    }
+
+    /// Set the request URL
+    pub fn url(mut self, url: String) -> Self {
+        self.url = Some(url);
+        self
+    }
+
+    /// Set the HTTP version
+    pub fn http_version(mut self, version: String) -> Self {
+        self.http_version = Some(version);
+        self
+    }
+
+    /// Set the request headers
+    pub fn headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Set the request body
+    pub fn body(mut self, body: Option<String>) -> Self {
+        self.body = body;
+        self
+    }
+
+    /// Set the line range
+    pub fn line_range(mut self, range: (usize, usize)) -> Self {
+        self.line_range = Some(range);
+        self
+    }
+
+    /// Set the request name
+    pub fn name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Set the file number
+    pub fn file_number(mut self, num: usize) -> Self {
+        self.file_number = Some(num);
+        self
+    }
+
+    /// Build the HttpRequest
+    pub fn build(self) -> HttpRequest {
+        HttpRequest {
+            method: self.method.unwrap_or(HttpMethod::GET),
+            url: self.url.unwrap_or_default(),
+            http_version: self.http_version.unwrap_or_else(|| "HTTP/1.1".to_string()),
+            headers: self.headers,
+            body: self.body,
+            line_range: self.line_range.unwrap_or((0, 0)),
+            name: self.name,
+            variables: self.variables,
+            file_number: self.file_number.unwrap_or(0),
+        }
+    }
+}
+
+impl HttpRequest {
+    /// Create a new builder for constructing an HttpRequest
+    pub fn builder() -> HttpRequestBuilder {
+        HttpRequestBuilder::new()
+    }
+
+    /// Validate that the URL is properly formatted
+    pub fn is_valid_url(&self) -> bool {
+        // Basic URL validation - checks for common patterns
+        let url_lower = self.url.to_lowercase();
+        url_lower.starts_with("http://") || url_lower.starts_with("https://")
+    }
+
+    /// Validate that the request has required body for methods that need it
+    pub fn has_required_body(&self) -> bool {
+        match self.method {
+            HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH => self.body.is_some(),
+            _ => true,
+        }
+    }
+}
+
+/// Represents the context of the file being edited
+#[derive(Debug, Clone)]
+pub struct FileContext {
+    /// Absolute path to the file
+    pub path: String,
+    /// Complete file content
+    pub content: String,
+    /// File language/extension (http, rest, etc.)
+    pub language: String,
+    /// All parsed requests in the file (ordered by file_number)
+    pub requests: Vec<HttpRequest>,
+    /// Maps separator line numbers to the file_number of the request that follows
+    pub separator_indexes: HashMap<usize, usize>,
+}
+
+impl FileContext {
+    /// Create a new file context from pre-parsed requests
+    pub fn new(
+        path: String,
+        content: String,
+        language: String,
+        mut requests: Vec<HttpRequest>,
+    ) -> Self {
+        requests.sort_by_key(|r| r.line_range.0);
+        Self {
+            path,
+            content,
+            language,
+            requests,
+            separator_indexes: HashMap::new(),
+        }
+    }
+
+    /// Parse entire file content into individual request blocks
+    /// Split at `###` delimiters, parse each block, assign sequential file_numbers
+    pub fn parse_file(content: &str) -> Vec<HttpRequest> {
+        let separators = Self::find_separators(content);
+        let lines: Vec<&str> = content.lines().collect();
+
+        let mut block_starts: Vec<usize> = vec![0];
+        block_starts.extend(separators.iter().map(|&s| s + 1));
+
+        let mut requests: Vec<HttpRequest> = Vec::new();
+
+        for (i, &start) in block_starts.iter().enumerate() {
+            let end = separators.get(i).copied().unwrap_or(lines.len());
+            if start >= end || start >= lines.len() {
+                continue;
+            }
+
+            let block_lines: Vec<&str> = lines[start..end].to_vec();
+            let first_non_empty = block_lines.iter().position(|l| !l.trim().is_empty());
+            if first_non_empty.is_none() {
+                continue;
+            }
+            let trimmed_block: Vec<&str> = block_lines[first_non_empty.unwrap()..].to_vec();
+
+            match Self::parse_request_block(&trimmed_block, start + first_non_empty.unwrap()) {
+                Ok(mut request) => {
+                    request.file_number = requests.len();
+                    requests.push(request);
+                }
+                Err(e) => {
+                    eprintln!("Warning: skipping malformed request block: {}", e);
+                }
+            }
+        }
+
+        requests
+    }
+
+    /// Create a new FileContext by auto-parsing content
+    pub fn from_content(path: String, content: String, language: String) -> Self {
+        let requests = Self::parse_file(&content);
+        let separators = Self::find_separators(&content);
+        let mut separator_indexes = HashMap::new();
+        for &sep_line in &separators {
+            if let Some(req) = requests.iter().find(|r| r.line_range.0 > sep_line) {
+                separator_indexes.insert(sep_line, req.file_number);
+            }
+        }
+        Self {
+            path,
+            content,
+            language,
+            requests,
+            separator_indexes,
+        }
+    }
+
+    /// Returns the user-facing message when no requests are found in the file
+    pub fn no_requests_message() -> &'static str {
+        "No requests found in file."
+    }
+
+    /// Find a request by its stable file_number
+    pub fn find_request_by_number(&self, file_number: usize) -> Option<&HttpRequest> {
+        self.requests.get(file_number)
+    }
+
+    /// Find all request separator lines in the content
+    pub fn find_separators(content: &str) -> Vec<usize> {
+        content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.trim().starts_with("###"))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Find the request that contains the cursor position
+    pub fn find_request_at_cursor(&self, cursor: CursorPosition) -> Option<&HttpRequest> {
+        self.requests.iter().find(|request| {
+            cursor.line >= request.line_range.0 && cursor.line <= request.line_range.1
+        })
+    }
+
+    /// Find the nearest request to the cursor position
+    pub fn find_nearest_request(&self, cursor: CursorPosition) -> Option<&HttpRequest> {
+        let mut nearest: Option<&HttpRequest> = None;
+        let mut nearest_distance = usize::MAX;
+
+        for request in &self.requests {
+            // Calculate distance to the start of the request
+            let distance = cursor.line.abs_diff(request.line_range.0);
+
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                nearest = Some(request);
+            }
+        }
+
+        nearest
+    }
+
+    /// Parse a request from a single line
+    pub fn parse_request_from_line(
+        line: &str,
+        line_number: usize,
+    ) -> Result<HttpRequest, RequestParseError> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Err(RequestParseError::InvalidSyntax("Empty line".to_string()));
+        }
+
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 2 {
+            return Err(RequestParseError::InvalidSyntax(
+                "Request line must contain at least method and URL".to_string(),
+            ));
+        }
+
+        let method = HttpMethod::parse(parts[0])
+            .ok_or_else(|| RequestParseError::InvalidMethod(parts[0].to_string()))?;
+        let url = parts[1].to_string();
+        let http_version = if parts.len() > 2 {
+            parts[2].to_string()
+        } else {
+            "HTTP/1.1".to_string()
+        };
+
+        Ok(HttpRequest::builder()
+            .method(method)
+            .url(url)
+            .http_version(http_version)
+            .line_range((line_number, line_number))
+            .build())
+    }
+
+    /// Parse a complete request block from multiple lines
+    pub fn parse_request_block(
+        lines: &[&str],
+        start_line: usize,
+    ) -> Result<HttpRequest, RequestParseError> {
+        if lines.is_empty() {
+            return Err(RequestParseError::InvalidSyntax(
+                "Empty request block".to_string(),
+            ));
+        }
+
+        // Parse the request line
+        let mut request = Self::parse_request_from_line(lines[0], start_line)?;
+
+        let mut headers: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut body_lines: Vec<String> = Vec::new();
+        let mut in_body = false;
+        let mut body_start = start_line;
+
+        // Parse headers and body
+        for (i, line) in lines.iter().enumerate().skip(1) {
+            let line_number = start_line + i;
+            let trimmed = line.trim();
+
+            // Check for blank line separating headers from body
+            if trimmed.is_empty() {
+                in_body = true;
+                body_start = line_number + 1;
+                continue;
+            }
+
+            if in_body {
+                body_lines.push(line.to_string());
+            } else if trimmed.contains(':') {
+                // Parse header
+                let parts: Vec<&str> = trimmed.splitn(2, ':').collect();
+                if parts.len() == 2 {
+                    let name = parts[0].trim().to_string();
+                    let value = parts[1].trim().to_string();
+                    headers.insert(name, value);
+                }
+            }
+        }
+
+        // Update request with parsed headers and body
+        request.headers = headers;
+        request.body = if body_lines.is_empty() {
+            None
+        } else {
+            Some(body_lines.join("\n"))
+        };
+
+        // Update line range to include the entire request block
+        let end_line = if body_lines.is_empty() {
+            start_line + lines.len() - 1
+        } else {
+            body_start + body_lines.len() - 1
+        };
+        request.line_range = (start_line, end_line);
+
+        Ok(request)
+    }
+}

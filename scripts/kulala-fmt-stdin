@@ -1,0 +1,10 @@
+#!/bin/bash
+# Wrapper for kulala-fmt that supports stdin → stdout formatting
+# Required because kulala-fmt operates on file paths only
+# For use with Zed's external formatter configuration
+set -e
+tmp=$(mktemp --suffix=.http)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+kulala-fmt format "$tmp"
+cat "$tmp"
