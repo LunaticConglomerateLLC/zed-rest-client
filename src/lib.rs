@@ -14,7 +14,7 @@
 //! - [`config`]: Runtime settings with safe defaults
 //! - [`response_formatter`]: Formats HTTP responses for terminal display
 //! - [`error_handler`]: Provides error types and error message formatting
-//!
+//! - [`variables`] engine (environments, dynamic values, response capture, `@auth` directives)
 //! # Usage
 //!
 //! Users can execute HTTP requests by:
@@ -33,6 +33,7 @@ pub mod http;
 mod panel;
 mod request_parser;
 mod response_formatter;
+pub mod variables;
 
 use zed_extension_api as zed;
 
@@ -113,12 +114,18 @@ struct ZedRestClientExtension {
     /// A `Mutex` provides the required `Send`/`Sync` for the `Extension` trait
     /// while still allowing mutation from the `&self` `run_slash_command` hook.
     panel_session: std::sync::Mutex<ResponsePanelSession>,
+    /// Loaded environment manager plus the per-launch active selection.
+    ///
+    /// The 0.1.0 host API has no durability surface, so the active environment
+    /// is kept in memory for the lifetime of the extension (research.md #2).
+    environment: std::sync::Mutex<variables::environment::EnvironmentManager>,
 }
 
 impl ZedRestClientExtension {
     fn new() -> Self {
         Self {
             panel_session: std::sync::Mutex::new(ResponsePanelSession::new()),
+            environment: std::sync::Mutex::new(variables::environment::EnvironmentManager::new()),
         }
     }
 }
@@ -165,13 +172,25 @@ impl zed::Extension for ZedRestClientExtension {
                     }
                 };
 
+                let _ = self.environment_runtime(Some(worktree));
                 let config = self.engine_config(Some(worktree));
                 let mode_label = match config.execution_mode {
                     ExecutionMode::Native => "zen-http native",
                     ExecutionMode::Cli => "httpYac CLI fallback",
                 };
 
+                let active_env_line = self
+                    .environment
+                    .lock()
+                    .unwrap()
+                    .active_name()
+                    .map(|name| format!("Active Environment: {}", name))
+                    .unwrap_or_else(|| {
+                        "Active Environment: none (No Environment mode)".to_string()
+                    });
+
                 let lines: Vec<String> = [
+                    active_env_line,
                     format!(
                         "Execution mode: {} ({})",
                         config.execution_mode.as_str(),
@@ -189,7 +208,46 @@ impl zed::Extension for ZedRestClientExtension {
                     sections: vec![],
                 })
             }
-            "send-request" => {                let file_content = match Self::current_buffer(worktree, &args)? {
+            "set-environment" => {
+                let env_name = args.first().cloned();
+                let mut matrix = self.environment.lock().unwrap();
+                let names = matrix.environment_names();
+                match env_name.as_deref() {
+                    Some(name) => match matrix.set_active(Some(name.to_string())) {
+                        Ok(()) => Ok(zed::SlashCommandOutput {
+                            text: format!("Current Environment: {}", name),
+                            sections: vec![],
+                        }),
+                        Err(e) => Err(format!("{}", e)),
+                    },
+                    None => {
+                        if names.is_empty() {
+                            return Ok(zed::SlashCommandOutput {
+                                text: "No environments found — create `environments.json` or `http-client.env.json` at the workspace root.".to_string(),
+                                sections: vec![],
+                            });
+                        }
+                        let mut lines = vec!["Set Environment: (active env listed)".to_string()];
+                        for name in &names {
+                            lines.push(format!(
+                                "{}  {}",
+                                if matrix.active_name() == Some(name.as_str()) {
+                                    "*"
+                                } else {
+                                    " "
+                                },
+                                name
+                            ));
+                        }
+                        Ok(zed::SlashCommandOutput {
+                            text: lines.join("\n"),
+                            sections: vec![],
+                        })
+                    }
+                }
+            }
+            "send-request" => {
+                let file_content = match Self::current_buffer(worktree, &args)? {
                     Some(content) => content,
                     None => return Ok(self.no_buffer_output()),
                 };
@@ -317,7 +375,11 @@ impl zed::Extension for ZedRestClientExtension {
                 };
                 let when = chrono::Utc::now().timestamp();
                 let filename = suggest_save_filename(&response.body_kind, when);
-                let mut text = format!("Save response body to `{}` ({} bytes):\n", filename, response.body.len());
+                let mut text = format!(
+                    "Save response body to `{}` ({} bytes):\n",
+                    filename,
+                    response.body.len()
+                );
                 if !response.body.is_empty() {
                     text.push('\n');
                     text.push_str(&response.body);
@@ -352,14 +414,35 @@ impl ZedRestClientExtension {
     /// Reads the `zed-rest-client.http.*` settings for the active worktree and
     /// falls back to defaults when the worktree is unavailable or the settings
     /// are missing/invalid.
+    /// Load (once) or return the cached [`EnvironmentManager`] for the worktree.
+    ///
+    /// On first call, reads the environment / `.env` files at the worktree root
+    /// through the host (`Worktree::read_text_file`), then keeps the loaded
+    /// manager (and active selection) in memory for the extension lifetime
+    /// (per-launch persistence, research.md #2).
+    fn environment_runtime(&self, worktree: Option<&zed::Worktree>) -> zed::Result<()> {
+        let mut matrix = self.environment.lock().unwrap();
+        if matrix.file_source.has_environment_file() || !matrix.dotenv_values.is_empty() {
+            return Ok(());
+        }
+        let worktree = worktree.ok_or_else(|| "no worktree".to_string())?;
+        let root = worktree.root_path();
+        let read = |_root: &str, filename: &str| -> Option<String> {
+            worktree.read_text_file(filename).ok()
+        };
+        let loaded = variables::environment::load_environment_from_disk(&[&root], &read)
+            .map_err(|e| format!("{}", e))?;
+        *matrix = loaded;
+        Ok(())
+    }
+
     fn engine_config(&self, worktree: Option<&zed::Worktree>) -> EngineConfig {
         EngineConfig::from_settings(
             self.settings_u64(worktree, "timeoutMs"),
             self.settings_bool(worktree, "followRedirects"),
             self.settings_bool(worktree, "tlsVerify"),
             self.settings_usize(worktree, "maxBodyBytes"),
-            self.settings_str(worktree, "executionMode")
-                .as_deref(),
+            self.settings_str(worktree, "executionMode").as_deref(),
         )
     }
 
@@ -409,7 +492,10 @@ impl ZedRestClientExtension {
 
     fn no_buffer_output(&self) -> zed::SlashCommandOutput {
         zed::SlashCommandOutput {
-            text: format!("Enter a request and re-run. {}", FileContext::no_requests_message()),
+            text: format!(
+                "Enter a request and re-run. {}",
+                FileContext::no_requests_message()
+            ),
             sections: vec![],
         }
     }

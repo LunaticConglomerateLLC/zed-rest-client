@@ -65,6 +65,18 @@ pub enum ExecutionError {
     InvalidResponseFormat(String),
     /// Authentication/authorization failed
     AuthorizationError(String),
+    /// A `{{variable}}` referenced in a request is not defined in any scope
+    UndefinedVariable(String),
+    /// Two or more `{{variables}}` reference each other cyclically
+    VariableCycle(String),
+    /// The environment file (or active environment selection) is invalid
+    InvalidEnvironmentFile(String),
+    /// A `response.body.path` capture path did not match the response body
+    ExtractionFailure(String),
+    /// A `$dynamic` generator invocation had wrong arguments
+    InvalidDynamicArgs(String),
+    /// An `@auth` directive was malformed or unsupported
+    InvalidAuthDirective(String),
 }
 
 impl fmt::Display for ExecutionError {
@@ -98,6 +110,32 @@ impl fmt::Display for ExecutionError {
             }
             ExecutionError::AuthorizationError(details) => {
                 write!(f, "Authorization failed: {}", details)
+            }
+            ExecutionError::UndefinedVariable(name) => {
+                write!(
+                    f,
+                    "Variable \"{{{{{}}}}}\" is not defined in current environment.",
+                    name
+                )
+            }
+            ExecutionError::VariableCycle(name) => {
+                write!(
+                    f,
+                    "Circular variable reference involving \"{{{{{}}}}}\".",
+                    name
+                )
+            }
+            ExecutionError::InvalidEnvironmentFile(reason) => {
+                write!(f, "Invalid environment file: {}.", reason)
+            }
+            ExecutionError::ExtractionFailure(path) => {
+                write!(f, "Not a valid JSON value at path \"{}\".", path)
+            }
+            ExecutionError::InvalidDynamicArgs(message) => {
+                write!(f, "{}", message)
+            }
+            ExecutionError::InvalidAuthDirective(reason) => {
+                write!(f, "Invalid @auth directive: {}.", reason)
             }
         }
     }

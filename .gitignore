@@ -30,6 +30,10 @@ Thumbs.db
 .env*
 !.env.example
 
+# HTTP client environment files (VSCode REST Client convention)
+environments.json
+http-client.env.json
+
 # Editor / IDE metadata
 .vscode/
 .idea/
