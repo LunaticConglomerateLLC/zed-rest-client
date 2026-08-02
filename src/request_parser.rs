@@ -104,6 +104,7 @@ pub struct HttpRequestBuilder {
 
 impl HttpRequestBuilder {
     /// Create a new HttpRequest builder
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
             method: None,

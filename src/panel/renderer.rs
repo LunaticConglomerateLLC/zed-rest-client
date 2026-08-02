@@ -1,0 +1,364 @@
+//! Response panel renderer.
+//!
+//! Produces the terminal-panel text for a [`HttpResponse`] per
+//! `contracts/response-panel.md`: a color-coded status line, header rows, and a
+//! syntax-highlighted body (this phase: JSON/XML/HTML/Text via ANSI).
+
+use std::collections::HashMap;
+
+use crate::panel::assets::{painted, CYAN, DIM, GREEN, MAGENTA, BLUE, RED, YELLOW};
+use crate::HttpResponse;
+
+/// Classification of a response body for rendering and saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpResponseBodyKind {
+    /// JSON (or `+json` structured type).
+    Json,
+    /// XML (or `+xml` structured type).
+    Xml,
+    /// HTML.
+    Html,
+    /// Plain text (default / unknown / empty).
+    Text,
+    /// Binary body (placeholder messaging this phase).
+    Binary,
+}
+
+/// Options controlling panel rendering.
+#[derive(Debug, Clone)]
+pub struct PanelRenderOptions {
+    /// Whether to show header rows (default `true`).
+    pub show_headers: bool,
+    /// Whether to show the execution timing on the status line (default `true`).
+    pub show_timing: bool,
+    /// Whether to apply syntax highlighting (default `true`).
+    pub syntax_highlight: bool,
+    /// Cap for body bytes rendered before truncation messaging.
+    pub max_body_bytes: usize,
+}
+
+impl Default for PanelRenderOptions {
+    fn default() -> Self {
+        Self {
+            show_headers: true,
+            show_timing: true,
+            syntax_highlight: true,
+            max_body_bytes: 10_485_760,
+        }
+    }
+}
+
+/// Color for `status_code`.
+fn status_color(code: u16) -> &'static str {
+    match code {
+        200..=299 => GREEN,
+        300..=399 => YELLOW,
+        400..=599 => RED,
+        _ => CYAN,
+    }
+}
+
+/// Format the status line: `HTTP {code} {text} · {ms}ms`.
+pub fn format_status_line(response: &HttpResponse, show_timing: bool) -> String {
+    let status = format!("HTTP {} {}", response.status_code, response.status_text);
+    let painted = painted(status_color(response.status_code), &status);
+    if show_timing {
+        format!("{} · {}ms", painted, response.execution_time_ms)
+    } else {
+        painted
+    }
+}
+
+/// Render header rows as `name: value`.
+fn render_headers(headers: &HashMap<String, String>) -> String {
+    let mut rows: Vec<(&String, &String)> = headers.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+    rows.iter()
+        .map(|(k, v)| format!("{}: {}", painted(CYAN, k), v))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render a single header line (thin wrapper for reuse; public for tests).
+#[allow(dead_code)]
+pub fn format_header_row(name: &str, value: &str) -> String {
+    format!("{}: {}", painted(CYAN, name), value)
+}
+
+/// Escape the raw body into a safe plain-text representation, capped to a
+/// prefix so panel output never bloats.
+pub fn render_body_as_plain(body: &str, max_bytes: usize) -> (String, bool) {
+    if body.len() <= max_bytes {
+        (body.to_string(), false)
+    } else {
+        (body.chars().take(max_bytes).collect(), true)
+    }
+}
+
+/// Render the body by its kind, honoring `PanelRenderOptions`.
+pub fn render_body(body: &str, kind: &HttpResponseBodyKind, show_headers_dummy: bool, max_bytes: usize) -> (String, bool) {
+    let _ = show_headers_dummy;
+    let (limited, truncated) = render_body_as_plain(body, max_bytes);
+    let rendered = match kind {
+        HttpResponseBodyKind::Json => {
+            if limited.trim_start().is_empty() {
+                limited
+            } else if limited.trim_start().starts_with('{') || limited.trim_start().starts_with('[') {
+                highlight_json(&limited)
+            } else {
+                highlight_json_scalar(&limited)
+            }
+        }
+        HttpResponseBodyKind::Xml => highlight_xml(&limited),
+        HttpResponseBodyKind::Html => highlight_html(&limited),
+        HttpResponseBodyKind::Binary => format!(
+            "Binary content ({} bytes) — use Save Response to inspect",
+            body.len()
+        ),
+        HttpResponseBodyKind::Text => limited,
+    };
+    (rendered, truncated)
+}
+
+/// Full panel render — the contract entry point.
+pub fn render(response: &HttpResponse, options: &PanelRenderOptions) -> String {
+    let status = format_status_line(response, options.show_timing);
+    let mut out = status;
+
+    if options.show_headers && !response.headers.is_empty() {
+        out.push('\n');
+        out.push('\n');
+        out.push_str(&render_headers(&response.headers));
+    }
+
+    if !response.body.is_empty() {
+        out.push('\n');
+        out.push('\n');
+    }
+
+    let (body, truncated) = render_body(&response.body, &response.body_kind, options.show_headers, options.max_body_bytes);
+    out.push_str(&body);
+
+    if truncated {
+        out.push_str("\n\n");
+        out.push_str(&painted(DIM, &format!(
+            "\u{23f8} body truncated at {} bytes (see Save Response)",
+            options.max_body_bytes
+        )));
+    }
+
+    out
+}
+
+/// Minimal JSON syntax highlighter (blue for punctuation/keys-lite approach).
+pub fn highlight_json(input: &str) -> String {
+    // Structural tokens stay blue; string values get magenta, keys dim/cyan.
+    let mut out = String::with_capacity(input.len() + 32);
+    let bytes: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = bytes[i];
+        match ch {
+            '"' => {
+                // scan string literal
+                let start = i;
+                i += 1;
+                let mut in_string = Vec::new();
+                in_string.push('"');
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    in_string.push(c);
+                    if c == '\\' && i + 1 < bytes.len() {
+                        in_string.push(bytes[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if c == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                let content: String = in_string.iter().collect();
+                // Keys end with a following ':' (non-colon after whitespace) => cyan; else value => magenta
+                let mut scan = i;
+                let mut is_key = false;
+                while scan < bytes.len() && (bytes[scan] == ' ' || bytes[scan] == '\t' || bytes[scan] == '\n' || bytes[scan] == '\r') {
+                    scan += 1;
+                }
+                if scan < bytes.len() && bytes[scan] == ':' {
+                    is_key = true;
+                }
+                if is_key {
+                    out.push_str(&painted(CYAN, &content));
+                } else {
+                    out.push_str(&painted(MAGENTA, &content));
+                }
+                let _ = start;
+            }
+            '{' | '}' | '[' | ']' | ',' | ':' => {
+                out.push_str(&painted(BLUE, &ch.to_string()));
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Highlight a JSON scalar (e.g. `true`, `42`, `null`).
+fn highlight_json_scalar(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.len() != input.len() {
+        // preserve leading whitespace
+        format!("{}{}", &input[..(input.len() - input.trim_start().len())], painted(BLUE, trimmed))
+    } else {
+        painted(BLUE, trimmed)
+    }
+}
+
+/// Minimal XML/HTML-tag highlighter (tags blue, attribute values magenta).
+fn highlight_tagged(input: &str, _is_html_aware: bool) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    let chars: Vec<char> = input.chars().collect();
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '<' => {
+                out.push_str(&painted(BLUE, "<"));
+                i += 1;
+                // advance to cover element name
+                while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '>' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                // swallow following whitespace, then optional attrs
+                out.push(' ');
+                i += 1;
+                while i < chars.len() && chars[i] != '>' {
+                    // attr value in quotes => magenta
+                    if chars[i] == '"' || chars[i] == '\'' {
+                        let quote = chars[i];
+                        out.push_str(&painted(MAGENTA, &quote.to_string()));
+                        i += 1;
+                        while i < chars.len() && chars[i] != quote {
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                        if i < chars.len() {
+                            out.push_str(&painted(MAGENTA, &chars[i].to_string()));
+                            i += 1;
+                        }
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if i < chars.len() {
+                    out.push_str(&painted(BLUE, ">"));
+                    i += 1;
+                }
+            }
+            '>' => {
+                out.push_str(&painted(BLUE, ">"));
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Highlight XML content.
+pub fn highlight_xml(input: &str) -> String {
+    highlight_tagged(input, false)
+}
+
+/// Highlight HTML content.
+pub fn highlight_html(input: &str) -> String {
+    highlight_tagged(input, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_response(status: u16, body: &str) -> HttpResponse {
+        HttpResponse::builder()
+            .status_code(status)
+            .status_text(if status == 200 { "OK".into() } else { "Found".into() })
+            .body(body.to_string())
+            .execution_time_ms(123)
+            .request_id("id".to_string())
+            .build()
+    }
+
+    #[test]
+    fn status_color_is_applied() {
+        let r = sample_response(200, "");
+        assert!(format_status_line(&r, true).contains("\x1b[1;32m"));
+        let r3 = sample_response(302, "");
+        assert!(format_status_line(&r3, false).contains("\x1b[1;33m"));
+        let r5 = sample_response(500, "");
+        assert!(format_status_line(&r5, false).contains("\x1b[1;31m"));
+    }
+
+    #[test]
+    fn status_line_has_timing() {
+        let r = sample_response(200, "");
+        assert!(format_status_line(&r, true).contains("123ms"));
+    }
+
+    #[test]
+    fn header_rows_format_key_value() {
+        let row = format_header_row("content-type", "application/json");
+        // Painted header name carries ANSI, but the value is plain text after the ": ".
+        assert!(row.contains(": application/json"));
+        assert!(row.contains("\x1b[36mcontent-type"));
+    }
+
+    #[test]
+    fn header_map_rendering_sorts_keys() {
+        let mut h = HashMap::new();
+        h.insert("header_b".to_string(), "2".to_string());
+        h.insert("header_a".to_string(), "1".to_string());
+        let rendered = render_headers(&h);
+        let key_a = rendered.find("header_a").unwrap();
+        let key_b = rendered.find("header_b").unwrap();
+        assert!(key_a < key_b, "headers should be sorted: {}", rendered);
+    }
+
+    #[test]
+    fn body_dispatch_by_kind() {
+        let (json_out, _) = render_body(r#"{"a":1}"#, &HttpResponseBodyKind::Json, true, 10_485_760);
+        assert!(json_out.contains("\x1b[34m{"));
+        let (xml_out, _) = render_body("<a>x</a>", &HttpResponseBodyKind::Xml, true, 10_485_760);
+        assert!(xml_out.contains("\x1b[34m<"));
+    }
+
+    #[test]
+    fn truncation_suffix_added() {
+        let response = sample_response(200, &"x".repeat(64));
+        let opts = PanelRenderOptions {
+            max_body_bytes: 16,
+            ..PanelRenderOptions::default()
+        };
+        let out = render(&response, &opts);
+        assert!(out.contains("truncated"));
+    }
+
+    #[test]
+    fn json_highlight_colors_keys_and_strings() {
+        let out = highlight_json(r#"{"name":"zed","n":2}"#);
+        assert!(out.contains("\x1b[36m\"name\"\x1b[0m"));
+        assert!(out.contains("\x1b[35m\"zed\"\x1b[0m"));
+    }
+}

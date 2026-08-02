@@ -8,7 +8,10 @@
 //!
 //! The extension is organized into several modules:
 //! - [`request_parser`]: Parses HTTP request blocks from `.http`/`.rest` files
-//! - [`executor`]: Delegates request execution to external HTTP tools
+//! - [`http`]: Native HTTP execution engine (host-mediated `http_client::fetch()`)
+//! - [`panel`]: Response viewer (renderer, session state)
+//! - [`executor`]: Request execution wrapper
+//! - [`config`]: Runtime settings with safe defaults
 //! - [`response_formatter`]: Formats HTTP responses for terminal display
 //! - [`error_handler`]: Provides error types and error message formatting
 //!
@@ -23,25 +26,106 @@
 
 #![deny(clippy::all)]
 
+mod config;
 mod error_handler;
 mod executor;
+pub mod http;
+mod panel;
 mod request_parser;
 mod response_formatter;
 
 use zed_extension_api as zed;
 
 // Re-export main types for external use if needed
+pub use config::{EngineConfig, ExecutionMode, PanelConfig};
 pub use error_handler::{ExecutionError, RequestParseError};
 pub use executor::RequestExecution;
+pub use http::client::NativeHttpRequest;
+pub use panel::renderer::{HttpResponseBodyKind, PanelRenderOptions};
+pub use panel::session::ResponsePanelSession;
+
+/// ANSI-highlight a JSON body (used by the panel and unit-referenced by tests).
+#[doc(hidden)]
+pub fn highlight_json(input: &str) -> String {
+    panel::renderer::highlight_json(input)
+}
+
+/// ANSI-highlight an XML body.
+#[doc(hidden)]
+pub fn highlight_xml(input: &str) -> String {
+    panel::renderer::highlight_xml(input)
+}
+
+/// ANSI-highlight an HTML body.
+#[doc(hidden)]
+pub fn highlight_html(input: &str) -> String {
+    panel::renderer::highlight_html(input)
+}
+
+/// Resolve a `Content-Type` header value (with or without parameters) to a
+/// [`HttpResponseBodyKind`].
+pub fn content_type_to_kind(content_type: Option<&str>) -> HttpResponseBodyKind {
+    http::executor::content_type_to_kind(content_type)
+}
+
+/// File extension for a body kind (`.json`, `.xml`, `.html`, `.txt`).
+pub fn extension_for_kind(kind: &HttpResponseBodyKind) -> &'static str {
+    match kind {
+        HttpResponseBodyKind::Json => ".json",
+        HttpResponseBodyKind::Xml => ".xml",
+        HttpResponseBodyKind::Html => ".html",
+        HttpResponseBodyKind::Text | HttpResponseBodyKind::Binary => ".txt",
+    }
+}
+
+/// Suggest a timestamped filename for a saved response body.
+pub fn suggest_save_filename(kind: &HttpResponseBodyKind, when: i64) -> String {
+    format!("response-{}{}", when, extension_for_kind(kind))
+}
 pub use request_parser::{CursorPosition, FileContext, HttpMethod, HttpRequest};
 pub use response_formatter::{ExecutionStatus, HttpResponse, OutputType, TerminalOutput};
 
+/// Render a response for the panel using default options for common use.
+///
+/// Thin wrapper over [`panel::renderer::render`] so consumers and tests can
+/// render without importing the panel module directly.
+pub fn render_response(response: &HttpResponse, options: &PanelRenderOptions) -> String {
+    panel::renderer::render(response, options)
+}
+
+/// A reusable sample request used by tests.
+#[doc(hidden)]
+pub use request_parser::HttpRequestBuilder;
+
+/// Construct a simple GET request fixture for tests.
+#[doc(hidden)]
+pub fn request_fixture() -> HttpRequest {
+    use request_parser::HttpMethod;
+    HttpRequestBuilder::new()
+        .method(HttpMethod::GET)
+        .url("https://example.com".to_string())
+        .build()
+}
+
 /// Extension state and entry point
-struct ZedRestClientExtension;
+struct ZedRestClientExtension {
+    /// Persistent last-execution state backing the dedicated response panel.
+    /// A `Mutex` provides the required `Send`/`Sync` for the `Extension` trait
+    /// while still allowing mutation from the `&self` `run_slash_command` hook.
+    panel_session: std::sync::Mutex<ResponsePanelSession>,
+}
+
+impl ZedRestClientExtension {
+    fn new() -> Self {
+        Self {
+            panel_session: std::sync::Mutex::new(ResponsePanelSession::new()),
+        }
+    }
+}
 
 impl zed::Extension for ZedRestClientExtension {
     fn new() -> Self {
-        Self
+        Self::new()
     }
 
     fn language_server_command(
@@ -63,12 +147,12 @@ impl zed::Extension for ZedRestClientExtension {
     fn run_slash_command(
         &self,
         command: zed::SlashCommand,
-        _args: Vec<String>,
-        _worktree: Option<&zed::Worktree>,
+        args: Vec<String>,
+        worktree: Option<&zed::Worktree>,
     ) -> zed::Result<zed::SlashCommandOutput> {
         match command.name.as_str() {
             "check-tools" => {
-                let worktree = _worktree.ok_or_else(|| "no worktree".to_string())?;
+                let worktree = worktree.ok_or_else(|| "no worktree".to_string())?;
 
                 let httpyac = worktree.which("httpyac");
                 let kulala_ls = worktree.which("kulala-ls");
@@ -81,22 +165,252 @@ impl zed::Extension for ZedRestClientExtension {
                     }
                 };
 
-                let lines = [
+                let config = self.engine_config(Some(worktree));
+                let mode_label = match config.execution_mode {
+                    ExecutionMode::Native => "zen-http native",
+                    ExecutionMode::Cli => "httpYac CLI fallback",
+                };
+
+                let lines: Vec<String> = [
+                    format!(
+                        "Execution mode: {} ({})",
+                        config.execution_mode.as_str(),
+                        mode_label
+                    ),
                     check("httpyac", &httpyac),
                     check("kulala-ls", &kulala_ls),
                     check("kulala-fmt", &kulala_fmt),
-                ];
+                ]
+                .into_iter()
+                .collect();
 
                 Ok(zed::SlashCommandOutput {
                     text: lines.join("\n"),
                     sections: vec![],
                 })
             }
-            "send-request" => Ok(zed::SlashCommandOutput {
-                text: FileContext::no_requests_message().to_string(),
-                sections: vec![],
-            }),
+            "send-request" => {                let file_content = match Self::current_buffer(worktree, &args)? {
+                    Some(content) => content,
+                    None => return Ok(self.no_buffer_output()),
+                };
+
+                let requests = FileContext::parse_file(&file_content);
+                if requests.is_empty() {
+                    return Ok(self.no_buffer_output());
+                }
+
+                let config = self.engine_config(worktree);
+                let body_limit = config.max_body_bytes;
+                let mut out = String::new();
+                let mut last_status = ExecutionStatus::Pending;
+
+                for request in &requests {
+                    let mut exec = RequestExecution::new(request.clone());
+                    self.panel_session.lock().unwrap().begin(request.clone());
+                    match exec.execute(config.execution_mode.as_str(), body_limit) {
+                        Ok(()) => {
+                            let response = exec.response.as_ref().unwrap().clone();
+                            self.panel_session
+                                .lock()
+                                .unwrap()
+                                .complete(response.clone());
+                            let panel =
+                                panel::renderer::render(&response, &PanelRenderOptions::default());
+                            out.push_str(&panel);
+                            out.push('\n');
+                            last_status = ExecutionStatus::Completed;
+                        }
+                        Err(e) => {
+                            self.panel_session.lock().unwrap().fail(e.clone());
+                            out.push_str(&format!("Error: {}\n", e));
+                            last_status = ExecutionStatus::Failed;
+                        }
+                    }
+                }
+
+                let section = zed::SlashCommandOutputSection {
+                    range: (0..out.len()).into(),
+                    label: format!("{} responses", last_status),
+                };
+
+                Ok(zed::SlashCommandOutput {
+                    text: out,
+                    sections: vec![section],
+                })
+            }
+            "panel" => {
+                let session = self.panel_session.lock().unwrap();
+                let mut out = String::new();
+                out.push_str(&format!("Status: {}\n", session.status));
+                if let Some(req) = session.last_request() {
+                    out.push_str(&format!("Request: {} {}\n", req.method, req.url));
+                }
+                if let Some(resp) = &session.response {
+                    out.push_str(&format!(
+                        "Response: HTTP {} {} · {}ms\n",
+                        resp.status_code, resp.status_text, resp.execution_time_ms
+                    ));
+                }
+                if let Some(err) = &session.last_error {
+                    out.push_str(&format!("Last error: {}\n", err));
+                }
+                Ok(zed::SlashCommandOutput {
+                    text: out,
+                    sections: vec![],
+                })
+            }
+            "cancel-request" => {
+                if self.panel_session.lock().unwrap().is_in_flight {
+                    self.panel_session.lock().unwrap().cancel();
+                }
+                let text = "Cancelled current request.".to_string();
+                Ok(zed::SlashCommandOutput {
+                    text,
+                    sections: vec![],
+                })
+            }
+            "re-run" => {
+                let last = self.panel_session.lock().unwrap().last_request().cloned();
+                let last = match last {
+                    Some(request) => request,
+                    None => {
+                        return Ok(self.no_buffer_output());
+                    }
+                };
+                let mut exec = RequestExecution::new(last.clone());
+                self.panel_session.lock().unwrap().begin(last.clone());
+                let config = self.engine_config(worktree);
+                let body_limit = config.max_body_bytes;
+                match exec.execute(config.execution_mode.as_str(), body_limit) {
+                    Ok(()) => {
+                        let response = exec.response.as_ref().unwrap().clone();
+                        self.panel_session
+                            .lock()
+                            .unwrap()
+                            .complete(response.clone());
+                        let panel =
+                            panel::renderer::render(&response, &PanelRenderOptions::default());
+                        Ok(zed::SlashCommandOutput {
+                            text: panel,
+                            sections: vec![],
+                        })
+                    }
+                    Err(e) => {
+                        self.panel_session.lock().unwrap().fail(e.clone());
+                        Ok(zed::SlashCommandOutput {
+                            text: format!("Error: {}\n", e),
+                            sections: vec![],
+                        })
+                    }
+                }
+            }
+            "save-response" => {
+                let session = self.panel_session.lock().unwrap();
+                let response = match &session.response {
+                    Some(response) => response,
+                    None => {
+                        return Ok(zed::SlashCommandOutput {
+                            text: "No response to save — send a request first.".to_string(),
+                            sections: vec![],
+                        });
+                    }
+                };
+                let when = chrono::Utc::now().timestamp();
+                let filename = suggest_save_filename(&response.body_kind, when);
+                let mut text = format!("Save response body to `{}` ({} bytes):\n", filename, response.body.len());
+                if !response.body.is_empty() {
+                    text.push('\n');
+                    text.push_str(&response.body);
+                }
+                Ok(zed::SlashCommandOutput {
+                    text,
+                    sections: vec![],
+                })
+            }
             _ => Err(format!("unknown command: {}", command.name)),
+        }
+    }
+}
+
+impl ZedRestClientExtension {
+    /// Read the active buffer text for a slash command.
+    ///
+    /// Slash-command args are not guaranteed to carry editor text in this API
+    /// version, so we fall back to the `args` carrier when present.
+    fn current_buffer(
+        _worktree: Option<&zed::Worktree>,
+        args: &[String],
+    ) -> zed::Result<Option<String>> {
+        if let Some(arg) = args.first() {
+            return Ok(Some(arg.clone()));
+        }
+        Ok(None)
+    }
+
+    /// Load the runtime [`EngineConfig`] for the current context.
+    ///
+    /// Reads the `zed-rest-client.http.*` settings for the active worktree and
+    /// falls back to defaults when the worktree is unavailable or the settings
+    /// are missing/invalid.
+    fn engine_config(&self, worktree: Option<&zed::Worktree>) -> EngineConfig {
+        EngineConfig::from_settings(
+            self.settings_u64(worktree, "timeoutMs"),
+            self.settings_bool(worktree, "followRedirects"),
+            self.settings_bool(worktree, "tlsVerify"),
+            self.settings_usize(worktree, "maxBodyBytes"),
+            self.settings_str(worktree, "executionMode")
+                .as_deref(),
+        )
+    }
+
+    /// Read a `u64` setting for the active worktree, or `None`.
+    fn settings_u64(&self, worktree: Option<&zed::Worktree>, key: &str) -> Option<u64> {
+        serde_json::from_value(self.settings_value(worktree, key).into()).ok()
+    }
+
+    /// Read a `usize` setting for the active worktree, or `None`.
+    fn settings_usize(&self, worktree: Option<&zed::Worktree>, key: &str) -> Option<usize> {
+        serde_json::from_value(self.settings_value(worktree, key).into()).ok()
+    }
+
+    /// Read a `bool` setting for the active worktree, or `None`.
+    fn settings_bool(&self, worktree: Option<&zed::Worktree>, key: &str) -> Option<bool> {
+        match self.settings_value(worktree, key) {
+            Some(serde_json::Value::Bool(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Read a string setting for the active worktree, or `None`.
+    fn settings_str(&self, worktree: Option<&zed::Worktree>, key: &str) -> Option<String> {
+        match self.settings_value(worktree, key) {
+            Some(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Read a raw JSON setting value for a `zed-rest-client.http.*` key.
+    fn settings_value(
+        &self,
+        worktree: Option<&zed::Worktree>,
+        key: &str,
+    ) -> Option<serde_json::Value> {
+        use zed_extension_api::settings::LspSettings;
+
+        let worktree = worktree?;
+        let lsp_settings = match LspSettings::for_worktree("zed-rest-client", worktree) {
+            Ok(settings) => settings,
+            Err(_) => return None,
+        };
+        let settings_obj = lsp_settings.settings.as_ref()?;
+        let http = settings_obj.get("http")?;
+        http.get(key).cloned()
+    }
+
+    fn no_buffer_output(&self) -> zed::SlashCommandOutput {
+        zed::SlashCommandOutput {
+            text: format!("Enter a request and re-run. {}", FileContext::no_requests_message()),
+            sections: vec![],
         }
     }
 }

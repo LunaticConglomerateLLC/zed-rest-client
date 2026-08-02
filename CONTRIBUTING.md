@@ -95,12 +95,23 @@ This project follows [Conventional Commits 1.0.0](https://www.conventionalcommit
 
 ```
 src/
-├── lib.rs                  # Extension registration, LSP, commands
+├── lib.rs                  # Extension registration, LSP, slash commands, panel session
 ├── main.rs                 # Thin entry point (not used in WASM)
 ├── request_parser.rs       # HTTP request parsing, cursor mapping
-├── executor.rs             # External tool delegation (httpyac)
+├── executor.rs             # RequestExecution (native engine or CLI fallback)
 ├── response_formatter.rs   # Terminal output formatting
-└── error_handler.rs        # Error types and messages
+├── error_handler.rs        # Error types and messages
+├── config.rs               # EngineConfig / PanelConfig runtime settings
+├── http/                   # Native HTTP execution engine
+│   ├── mod.rs
+│   ├── client.rs           # NativeHttpRequest → zed http_client::HttpRequest
+│   ├── executor.rs         # fetch(), truncation, content-type → kind
+│   └── error.rs            # classify() host-error → ExecutionError
+└── panel/                  # Response viewer
+    ├── mod.rs
+    ├── renderer.rs         # HttpResponseBodyKind, ANSI highlighters, render()
+    ├── assets.rs           # ANSI color constants
+    └── session.rs          # ResponsePanelSession (persistible)
 
 tests/
 ├── mod.rs

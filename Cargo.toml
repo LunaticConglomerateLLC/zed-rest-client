@@ -7,6 +7,13 @@ license = "MIT"
 authors = ["stefano"]
 publish = false
 
+# Feature gates integration tests that require the live Zed host runtime
+# (`http_client::fetch()` aborts under plain `cargo test`). Enable with
+# `--features integration_live` when executing inside the Zed host.
+[features]
+default = []
+integration_live = []
+
 # Zed extensions are loaded as a WebAssembly module.
 [lib]
 crate-type = ["cdylib", "rlib"]

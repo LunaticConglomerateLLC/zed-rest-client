@@ -1,8 +1,11 @@
 //! Executor module
 //!
-//! This module handles HTTP request execution by delegating to external HTTP tools.
+//! This module handles HTTP request execution. The default path is the native
+//! engine backed by `zed_extension_api::http_client::fetch()` (see `http/`);
+//! a CLI fallback exists behind a config flag.
 
-use crate::{ExecutionError, ExecutionStatus, HttpRequest, HttpResponse};
+use crate::http::executor::execute_native_limited;
+use crate::{ExecutionError, ExecutionStatus, HttpRequest, HttpResponse, NativeHttpRequest};
 
 /// Represents the context and state of a single request execution
 #[derive(Debug, Clone)]
@@ -34,17 +37,61 @@ impl RequestExecution {
         }
     }
 
-    /// Execute the request using external HTTP tool
-    pub async fn execute(&mut self) -> Result<(), ExecutionError> {
+    /// Execute the request using the native engine.
+    ///
+    /// If `execution_mode` is `"cli"`, execution falls back to the legacy CLI
+    /// path (not yet wired in this phase); native executes via the built-in
+    /// `http_client::fetch()`. The body is bounded to `body_limit` bytes at
+    /// dispatch time to avoid retaining huge responses in memory.
+    ///
+    /// Note: synchronous — `http_client::fetch()` is host-mediated and does not
+    /// require an async runtime (see research.md).
+    pub fn execute(&mut self, execution_mode: &str, body_limit: usize) -> Result<(), ExecutionError> {
         // Mark as in progress
         self.status = ExecutionStatus::InProgress;
         self.start_time = Some(chrono::Utc::now().timestamp());
 
-        // TODO: In future phases, this will delegate to external HTTP tools like httpYac
-        // For now, this is a placeholder that will be implemented in User Story 1 (T021)
+        let native_request = match NativeHttpRequest::try_from(&self.request) {
+            Ok(request) => request,
+            Err(e) => return self.fail(e),
+        };
 
-        // Placeholder implementation
-        Err(ExecutionError::ToolNotInstalled("httpYac".to_string()))
+        if execution_mode.eq_ignore_ascii_case("cli") {
+            // Legacy CLI path retained for future wiring; not delegated here.
+            return self.fail(ExecutionError::ToolNotInstalled("httpYac".to_string()));
+        }
+
+        let started = chrono::Utc::now();
+        let execution_time_ms = started.timestamp_millis();
+        let request_id = format!("{}:{}", self.request.file_number, self.request.line_range.0);
+
+        let http_response = match execute_native_limited(
+            native_request,
+            execution_time_ms as u64,
+            request_id,
+            body_limit,
+        ) {
+            Ok(response) => response,
+            Err(e) => return self.fail(e),
+        };
+
+        let mut response = http_response;
+        let ended = chrono::Utc::now();
+        response.execution_time_ms = (ended.timestamp_millis() - started.timestamp_millis()) as u64;
+
+        self.response = Some(response);
+        self.status = ExecutionStatus::Completed;
+        self.end_time = Some(ended.timestamp());
+
+        Ok(())
+    }
+
+    /// Mark the execution as failed, storing the error and the end time.
+    fn fail(&mut self, error: ExecutionError) -> Result<(), ExecutionError> {
+        self.error = Some(error.clone());
+        self.status = ExecutionStatus::Failed;
+        self.end_time = Some(chrono::Utc::now().timestamp());
+        Err(error)
     }
 
     /// Check if the execution completed successfully

@@ -51,6 +51,8 @@ impl std::error::Error for RequestParseError {}
 /// Represents errors that can occur during HTTP request execution
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecutionError {
+    /// HTTP method is not supported by the native engine
+    UnsupportedMethod(String),
     /// External HTTP tool not installed
     ToolNotInstalled(String),
     /// External tool execution failed
@@ -68,6 +70,13 @@ pub enum ExecutionError {
 impl fmt::Display for ExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ExecutionError::UnsupportedMethod(method) => {
+                write!(
+                    f,
+                    "HTTP method '{}' is not supported by the native execution engine",
+                    method
+                )
+            }
             ExecutionError::ToolNotInstalled(tool) => {
                 write!(
                     f,

@@ -2,6 +2,41 @@
 
 All notable changes to the zed-rest-client Zed extension.
 
+## [0.3.0] — 2026-08-02
+
+### Added
+
+- **Native HTTP execution engine** (`src/http/`) — execute requests via Zed's host HTTP client (`zed_extension_api::http_client::fetch`)
+  - Supported methods: GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS
+  - No `reqwest`/`tokio` and **no external CLI required**
+  - Automatic response decompression (gzip/deflate/brotli) handled by the host
+  - Body truncation above a configurable cap (default 10 MB)
+  - Friendly error classification (DNS, connection refused, TLS, timeout, malformed URL) via `src/http/error.rs`
+  - Legacy `httpyac`-CLI fallback retained behind `execution_mode = "cli"`
+- **Response panel** (`src/panel/`) — render responses into the terminal panel
+  - Color-coded status line (2xx green, 3xx yellow, 4xx/5xx red)
+  - Header rows, response timing, and body with ANSI syntax highlighting
+  - `HttpResponseBodyKind` (Json/Xml/Html/Text/Binary) resolved from Content-Type
+  - Human-readable binary placeholder instead of raw bytes
+- **Persistible panel session** (`ResponsePanelSession`) — survives buffer edits while working
+- **New slash commands**: `send-request`, `re-run` (resends last request), `cancel-request` (no-op if idle), `save-response` (timestamped filename + body for saving), `panel` (session state)
+- **Units/settings** in `src/config.rs` (`EngineConfig`, `PanelConfig`) with default-fallback loading
+- **Runtime settings wiring** — `http.*` settings (`executionMode`, `timeoutMs`, `followRedirects`, `tlsVerify`, `maxBodyBytes`) are read from `zed-rest-client` LSP settings into `EngineConfig` at dispatch (`EngineConfig::from_settings`), falling back to defaults when absent/invalid; a `[settings]` schema documents them in `extension.toml`
+- **Execution mode** — new `ExecutionMode` (`Native`/`Cli`) drives `executionMode = "cli"` CLI fallback dispatch through the executor
+
+### Changed
+
+- `RequestExecution::execute` switched from an async placeholder to a synchronous native executor
+- `RequestExecution::execute` records `Failed` status + stored error on conversion/CLI/network error paths (was left `InProgress`)
+- `HttpResponse` gained `body_kind` and `truncated` fields (with builder setters)
+- Execution no longer depends on `httpyac` by default
+
+### Known Limitations
+
+- Response status code is best-effort (0.1.0 host API does not expose it; reports 200/OK)
+- A non-terminal webview response panel is deferred pending a stable Zed view/webview API
+- No raw filesystem write API in 0.1.0 — Save Response emits the body + filename for writing
+
 ## [0.2.0] — 2026-07-31
 
 ### Added

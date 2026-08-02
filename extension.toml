@@ -2,7 +2,7 @@
 # Reference: https://zed.dev/docs/extensions (schema verified at implementation time)
 id = "zed-rest-client"
 name = "Zed REST Client"
-version = "0.1.0"
+version = "0.3.0"
 description = "Execute HTTP requests from .http/.rest files directly in Zed"
 authors = ["stefano"]
 
@@ -13,3 +13,12 @@ commit = "e061995f0caf2fa30f68fa1fdf2c08bcbd4629a8"
 [language_servers.kulala-ls]
 name = "Kulala LS"
 languages = ["HTTP"]
+
+# User-configurable runtime settings (see contracts/configuration.md).
+# In the Zed settings UI these are nested under `zed-rest-client.http.*`.
+[settings]
+executionMode = { type = "string", default = "native", enum = ["native", "cli"], description = "Execution mode: native engine or httpYac CLI fallback" }
+timeoutMs = { type = "number", default = 30000, description = "Request timeout in milliseconds" }
+followRedirects = { type = "boolean", default = true, description = "Follow HTTP redirects (up to 5)" }
+tlsVerify = { type = "boolean", default = true, description = "Verify TLS certificates" }
+maxBodyBytes = { type = "number", default = 10485760, description = "Response body display cap in bytes" }

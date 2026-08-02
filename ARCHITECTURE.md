@@ -8,36 +8,41 @@ High-level design of the zed-rest-client Zed extension.
 User opens .http file in Zed
          │
          ▼
-┌─────────────────────────────────┐
-│  Zed Extension Host (WASI/Wasmer)│
-│                                  │
-│  ┌────────────────────────────┐ │
-│  │  ZedRestClientExtension    │ │
-│  │  ├─ language_server_command│ │ ── kulala-ls (LSP)
-│  │  ├─ send_request_command   │ │ ── httpyac (executor)
-│  │  └─ check_tools_command    │ │ ── CLI discovery
-│  └────────────────────────────┘ │
-│                                  │
-│  ┌────────────────────────────┐ │
-│  │  request_parser            │ │
-│  │  ├─ HttpRequest            │ │
-│  │  ├─ FileContext            │ │
-│  │  ├─ parse_file()           │ │
-│  │  └─ cursor-aware lookup    │ │
-│  └────────────────────────────┘ │
-│                                  │
-│  ┌────────────────────────────┐ │
-│  │  executor                  │ │
-│  │  └─ RequestExecution       │ │
-│  │     (delegates to httpyac) │ │
-│  └────────────────────────────┘ │
-└─────────────────────────────────┘
-         │
-         ▼
-┌─────────────┐  ┌──────────┐  ┌───────────┐
-│  httpyac    │  │kulala-ls │  │kulala-fmt │
-│  (HTTP CLI) │  │ (LSP)    │  │(formatter)│
-└─────────────┘  └──────────┘  └───────────┘
+┌──────────────────────────────────────┐
+│  Zed Extension Host (WASI/Wasmtime)  │
+│                                      │
+│  ┌────────────────────────────────┐  │
+│  │  ZedRestClientExtension        │  │
+│  │  ├─ language_server_command    │──│─ kulala-ls (LSP)
+│  │  ├─ run_slash_command          │  │
+│  │  │   send-request / re-run     │  │
+│  │  │   cancel-request / save      │  │
+│  │  │   panel / check-tools        │  │
+│  │  └─ panel_session (persistent)  │  │
+│  └────────────────────────────────┘  │
+│                                      │
+│  ┌────────────────────────────────┐  │
+│  │  request_parser               │  │
+│  │  ├─ HttpRequest               │  │
+│  │  ├─ FileContext               │  │
+│  │  ├─ parse_file()              │  │
+│  │  └─ cursor-aware lookup       │  │
+│  └────────────────────────────────┘  │
+│                                      │
+│  ┌────────────────────────────────┐  │
+│  │  http (native engine)          │  │
+│  │  ├─ client (NativeHttpRequest) │  │
+│  │  ├─ executor (fetch)           │──│→ host http_client::fetch()
+│  │  └─ error (classify)           │  │
+│  └────────────────────────────────┘  │
+│                                      │
+│  ┌────────────────────────────────┐  │
+│  │  panel (response viewer)       │  │
+│  │  ├─ renderer                   │  │
+│  │  ├─ assets (ANSI)              │  │
+│  │  └─ session                    │  │
+│  └────────────────────────────────┘  │
+└──────────────────────────────────────┘
 ```
 
 ## Module Responsibilities
@@ -64,13 +69,37 @@ User opens .http file in Zed
 
 ### `src/executor.rs` — Request Execution
 
-**Purpose**: Execute parsed HTTP requests by delegating to the `httpyac` CLI tool.
+**Purpose**: Execute parsed HTTP requests via the native engine (or legacy CLI fallback).
 
 **Key types**:
 - `RequestExecution` — tracks request, response, error, status (Pending/InProgress/Completed/Failed/Cancelled), and timing
 - `ExecutionStatus` — linear state enum (Pending → InProgress → Completed | Failed | Cancelled)
 
-**Current state**: Placeholder — returns `ToolNotInstalled` error. Full `httpyac` integration ships in a future phase.
+**Current state**: `execute()` is synchronous and calls `execute_native_limited()` (the `http` engine). Passing `execution_mode == "cli"` routes to the legacy `httpyac` path (`ToolNotInstalled` if absent).
+
+### `src/http/` — Native HTTP Engine
+
+**Purpose**: Perform actual HTTP I/O via the Zed host's HTTP client — no `reqwest`, no `tokio`, no external CLI required (constitution-compliant).
+
+**Key modules**:
+- `client.rs` — `NativeHttpRequest`, maps a parsed `HttpRequest` (7 supported methods; custom → `UnsupportedMethod`) into a `zed_extension_api::http_client::HttpRequest` via builder (redirect policy `FollowLimit(5)` or `NoFollow`)
+- `error.rs` — `classify(&str)` maps raw host error strings to friendly `ExecutionError` variants (DNS, connection refused, TLS, timeout, invalid URL)
+- `executor.rs` — `execute_native_limited(request, elapsed, id, body_limit)` calls `http_client::fetch()`, extracts the content-type, truncates oversized bodies, and builds an `HttpResponse` with `body_kind`
+
+**Host decompression**: gzip/deflate/brotli are handled by the Zed host HTTP stack.
+
+### `src/panel/` — Response Viewer
+
+**Purpose**: Render responses into the terminal panel with ANSI styling.
+
+**Key modules**:
+- `renderer.rs` — `HttpResponseBodyKind` (Json/Xml/Html/Text/Binary), `render()`, ANSI JSON/XML/HTML highlighters, `Content-Type → kind` resolution
+- `assets.rs` — ANSI constants and `painted()` helper
+- `session.rs` — `ResponsePanelSession`, persistible last request/response/status across buffer edits
+
+### `src/config.rs` — Runtime Settings
+
+**Purpose**: Provide `EngineConfig` and `PanelConfig` with safe defaults (timeout 30s, follow redirects, tls verify, max body 10 MB) and default-fallback loading.
 
 ### `src/error_handler.rs` — Error Types
 
@@ -78,28 +107,27 @@ User opens .http file in Zed
 
 **Key types**:
 - `RequestParseError` — InvalidMethod, InvalidUrl, InvalidHeader, MissingBody, InvalidSyntax, CursorNotOnRequest
-- `ExecutionError` — ToolNotInstalled, ToolExecutionFailed, NetworkError, TimeoutError, InvalidResponseFormat, AuthorizationError
+- `ExecutionError` — ToolNotInstalled, ToolExecutionFailed, NetworkError, TimeoutError, InvalidResponseFormat, AuthorizationError, UnsupportedMethod
 
 ### `src/response_formatter.rs` — Output Formatting
 
 **Purpose**: Structure HTTP responses and terminal output for display.
 
 **Key types**:
-- `HttpResponse` — status code, status text, headers, body, timing, request ID
+- `HttpResponse` — status code, status text, headers, `body_kind`, `truncated`, body, timing, request ID
 - `OutputType` — Success, Error, Info, Warning
 - `TerminalOutput` — content + type + timestamp for terminal display
 - `ExecutionStatus` — linear state tracking for executions
 
 ### `src/lib.rs` — Extension Entry Point
 
-**Purpose**: Register the extension with Zeds Extension API, wire commands and LSP.
+**Purpose**: Register the extension with Zeds Extension API, wire slash commands and LSP.
 
 **Key features**:
-- `ZedRestClientExtension` implementing `zed_extension_api::Extension`
+- `ZedRestClientExtension` implementing `zed_extension_api::Extension`, holding a `Mutex<ResponsePanelSession>`
 - `language_server_command()` — discovers `kulala-ls` via `worktree.which()`
+- `run_slash_command()` — `send-request`, `re-run`, `cancel-request`, `save-response`, `panel`, `check-tools`
 - `register_extension!()` — macro entry point for WASM compilation
-
-**Future additions**: `send_request_command`, `check_tools_command`.
 
 ### `src/main.rs` — Thin Shim
 
@@ -204,28 +232,27 @@ Each `HttpRequest` carries a `file_number: usize` field. Assigned during `parse_
 Cursor Position in Editor (line, column)
     │
     ▼
-FileContext::from_content(path, content, language)
-    │
-    ├─ parse_file(content) → Vec<HttpRequest>
-    └─ separator_indexes populated
+FileContext::from_content(path, content, language) → parse_file(content) → Vec<HttpRequest>
     │
     ▼
-FileContext::find_request_at_cursor(cursor)
-    │
-    ├─ Found → extract request text
-    └─ Not found → fallback: find_nearest_request(cursor)
-         │
-         ├─ Found → extract request text
-         └─ Not found → display "No requests found"
+run_slash_command("send-request")
     │
     ▼
-executor::execute(request)
+for each parsed request:
+    RequestExecution::new(request)
+        ├─ panel_session.begin(request)         → InProgress
+        ├─ execute("native", body_limit)
+        │     └─ NativeHttpRequest::try_from → into_zed_request()
+        │            └─ http_client::fetch(&zed_request)   (host-side I/O)
+        │                   └─ classify(raw) on Err → ExecutionError
+        │     └─ execute_native_limited(...) → HttpResponse{body_kind, truncated}
+        └─ panel_session.complete(response) / fail(err)
     │
     ▼
-httpyac send → stdout
+panel::renderer::render(response, &PanelRenderOptions) → ANSI text
     │
     ▼
-TerminalOutput → display in terminal panel
+SlashCommandOutput → shown in the editor/terminal panel
 ```
 
 ## Design Decisions
@@ -234,15 +261,19 @@ TerminalOutput → display in terminal panel
 
 2. **TDD mandate** — All `.rs` file changes require RED (failing test) before GREEN (implementation). Non-Rust artifacts (.scm, .toml, .sh, .md) are exempt.
 
-3. **External tool delegation** (constitution violation, justified) — HTTP execution delegates to `httpyac`. This is necessary because implementing an HTTP client from scratch inside a Wasm sandbox is impractical given the constraints.
+3. **Native HTTP execution via host client** — The engine uses `zed_extension_api::http_client::fetch()`, performed by the Zed host on the extension's behalf. This avoids `reqwest`/`tokio` (which cannot spawn threads in the WASM sandbox) and removes the previous `httpyac` external-tool dependency (resolving the Phase 1/2 constitution violation).
 
-4. **Formatter wrapper** (constitution violation, justified) — Formatting uses a bash wrapper script (`kulala-fmt-stdin`). This is necessary because the extension cannot spawn processes and `kulala-fmt` does not support stdin/stdout.
+4. **Terminal-panel response viewer** — Responses render into the terminal panel with ANSI styling (a transparent `SlashCommandOutput`). A fully interactive non-terminal webview panel and interactive JSON tree are deferred pending a stable Zed view/webview API.
 
-5. **No format_provider API** — Zed extensions have no programmatic formatter API. Formatting is a user configuration setting (in `settings.json`) using the external formatter model.
+5. **Host-mediated timeout boundary (FR-011)** — `http.timeoutMs` is read from settings into `EngineConfig` (default `30_000`), but the 0.1.0 host `http_client::fetch()` exposes **no per-request timeout field** (`http-request` carries only method, url, headers, body, redirect-policy). Timeouts are therefore enforced and surfaced by the Zed host runtime; the engine maps raw host timeout/deadline errors to `ExecutionError::TimeoutError` via `http::error::classify`. `timeoutMs` is accepted and reserved so a future host API can honor it, and remains part of the configured surface documented in `contracts/configuration.md`.
 
-6. **No completion_provider API** — Zed extensions have no programmatic completion API. Completions are provided through an LSP server (`kulala-ls`).
+6. **Formatter wrapper** (constitution violation, justified) — Formatting uses a bash wrapper script (`kulala-fmt-stdin`). This is necessary because the extension cannot spawn processes and `kulala-fmt` does not support stdin/stdout.
 
-7. **Grammars compile to WASM** — Tree-sitter grammars are compiled to WebAssembly by Zed at load time. The extension declares the grammar repository and pin in `extension.toml`.
+7. **No format_provider API** — Zed extensions have no programmatic formatter API. Formatting is a user configuration setting (in `settings.json`) using the external formatter model.
+
+8. **No completion_provider API** — Zed extensions have no programmatic completion API. Completions are provided through an LSP server (`kulala-ls`).
+
+9. **Grammars compile to WASM** — Tree-sitter grammars are compiled to WebAssembly by Zed at load time. The extension declares the grammar repository and pin in `extension.toml`.
 
 ## Extension Manifest
 

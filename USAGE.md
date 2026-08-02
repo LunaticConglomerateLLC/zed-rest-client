@@ -130,13 +130,36 @@ Run `Zed Rest Client: Check Tools` to verify which tools are available:
 
 1. Open a `.http` or `.rest` file
 2. Place your cursor on or near the request you want to send
-3. Run `Zed Rest Client: Send Request` (from the command palette)
+3. Run `Zed REST Client: Send Request` (from the command palette)
 
 The extension will:
 1. Parse the file into request blocks
 2. Identify the request at/nearest your cursor
-3. Send it to `httpyac` for execution
-4. Display the response in the terminal panel
+3. Execute it **natively** via Zed's host HTTP client (no external CLI required)
+4. Render the response in the terminal panel
+
+### Native Execution
+
+Execution uses `zed_extension_api::http_client::fetch()`, performed on the Zed
+host side. Supported methods: GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS.
+Responses are automatically decompressed by the host (gzip/deflate/brotli).
+
+A body larger than the configured cap (default 10 MB) is truncated with a
+"body truncated" notice. A request still in flight when a new one is sent is
+shown as its own entry; cancel is available for the in-flight request.
+
+### CLI Fallback
+
+To use the legacy `httpyac`-CLI path instead of the native engine, set
+`"zed-rest-client": { "execution_mode": "cli" }` in your Zed settings and
+install `httpyac` (`npm install -g httpyac`).
+
+### Re-run, Cancel, Save, Panel
+
+- **Re-run** (`Zed REST Client: Re-run`): re-sends the **last** executed request, regardless of where the cursor currently is.
+- **Cancel** (`Zed REST Client: Cancel`): aborts the in-flight request and marks the session cancelled; a graceful no-op if nothing is in flight.
+- **Save Response** (`Zed REST Client: Save Response`): emits the response body under a timestamped filename whose extension derives from the Content-Type (`.json`/`.xml`/`.html`/`.txt`), for writing to disk.
+- **Panel** (`Zed REST Client: Panel`): prints the persistible session state (current status, last request, response status/timing, last error).
 
 ### Multi-Request Example
 
@@ -169,7 +192,9 @@ No default keyboard shortcuts are set. Bind them in your `keymap.json`:
     "context": "Editor && language == 'HTTP'",
     "bindings": {
       "cmd-enter": "zed-rest-client.send-request",
-      "ctrl-shift-c": "zed-rest-client.check-tools"
+      "cmd-shift-enter": "zed-rest-client.re-run",
+      "ctrl-shift-c": "zed-rest-client.cancel-request",
+      "ctrl-shift-p": "zed-rest-client.panel"
     }
   }
 ]
@@ -197,5 +222,6 @@ No default keyboard shortcuts are set. Bind them in your `keymap.json`:
 
 ### "Tool not installed" on Send Request
 
+- The native engine does **not** require `httpyac`. A "tool not installed" message only appears if you set `execution_mode` to `"cli"` without installing `httpyac`.
 - Install `httpyac`: `npm install -g httpyac`
-- Run `Zed Rest Client: Check Tools` to verify discovery
+- Run `Zed REST Client: Check Tools` to verify discovery

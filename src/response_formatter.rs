@@ -6,6 +6,8 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::panel::renderer::HttpResponseBodyKind;
+
 /// Represents the HTTP response received from an executed request
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -21,6 +23,10 @@ pub struct HttpResponse {
     pub execution_time_ms: u64,
     /// Unique identifier for the request
     pub request_id: String,
+    /// Classified body kind for rendering/saving
+    pub body_kind: HttpResponseBodyKind,
+    /// Whether the body was truncated at the display cap
+    pub truncated: bool,
 }
 
 /// Builder for constructing HttpResponse instances
@@ -31,6 +37,8 @@ pub struct HttpResponseBuilder {
     body: String,
     execution_time_ms: Option<u64>,
     request_id: Option<String>,
+    body_kind: Option<HttpResponseBodyKind>,
+    truncated: Option<bool>,
 }
 
 impl HttpResponseBuilder {
@@ -43,6 +51,8 @@ impl HttpResponseBuilder {
             body: String::new(),
             execution_time_ms: None,
             request_id: None,
+            body_kind: None,
+            truncated: None,
         }
     }
 
@@ -82,6 +92,18 @@ impl HttpResponseBuilder {
         self
     }
 
+    /// Set the classified body kind
+    pub fn body_kind(mut self, kind: HttpResponseBodyKind) -> Self {
+        self.body_kind = Some(kind);
+        self
+    }
+
+    /// Set the truncation flag
+    pub fn truncated(mut self, truncated: bool) -> Self {
+        self.truncated = Some(truncated);
+        self
+    }
+
     /// Build the HttpResponse
     pub fn build(self) -> HttpResponse {
         HttpResponse {
@@ -91,6 +113,8 @@ impl HttpResponseBuilder {
             body: self.body,
             execution_time_ms: self.execution_time_ms.unwrap_or(0),
             request_id: self.request_id.unwrap_or_else(|| "unknown".to_string()),
+            body_kind: self.body_kind.unwrap_or(HttpResponseBodyKind::Text),
+            truncated: self.truncated.unwrap_or(false),
         }
     }
 }
