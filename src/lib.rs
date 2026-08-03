@@ -472,24 +472,26 @@ impl ZedRestClientExtension {
     /// Reads the `zed-rest-client.http.*` settings for the active worktree and
     /// falls back to defaults when the worktree is unavailable or the settings
     /// are missing/invalid.
-    /// Load (once) or return the cached [`EnvironmentManager`] for the worktree.
+    /// Re-read the environment / `.env` files at the worktree root through the
+    /// host (`Worktree::read_text_file`) for the current dispatch.
     ///
-    /// On first call, reads the environment / `.env` files at the worktree root
-    /// through the host (`Worktree::read_text_file`), then keeps the loaded
-    /// manager (and active selection) in memory for the extension lifetime
-    /// (per-launch persistence, research.md #2).
+    /// Loads fresh each call so edits to `environments.json` /
+    /// `http-client.env.json` / `.env` apply without an extension reload
+    /// (plan.md §Storage — no caching). The active-environment *selection*
+    /// is preserved across reloads (per-launch, research.md #2).
     fn environment_runtime(&self, worktree: Option<&zed::Worktree>) -> zed::Result<()> {
         let mut matrix = self.environment.lock().unwrap();
-        if matrix.file_source.has_environment_file() || !matrix.dotenv_values.is_empty() {
-            return Ok(());
-        }
+        let active_previously = matrix.active_name().map(str::to_string);
         let worktree = worktree.ok_or_else(|| "no worktree".to_string())?;
         let root = worktree.root_path();
         let read = |_root: &str, filename: &str| -> Option<String> {
             worktree.read_text_file(filename).ok()
         };
-        let loaded = variables::environment::load_environment_from_disk(&[&root], &read)
+        let mut loaded = variables::environment::load_environment_from_disk(&[&root], &read)
             .map_err(|e| format!("{}", e))?;
+        if let Some(name) = active_previously {
+            let _ = loaded.set_active(Some(name));
+        }
         *matrix = loaded;
         Ok(())
     }

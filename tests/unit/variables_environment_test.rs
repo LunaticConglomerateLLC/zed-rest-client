@@ -183,6 +183,43 @@ fn test_load_from_disk_malformed_file_is_invalid_environment_file() {
 }
 
 #[test]
+fn test_load_from_disk_reload_applies_changed_file_values() {
+    // T045 (convergence): re-reading the environment JSON on each dispatch must
+    // surface on-disk edits without an extension reload, while preserving the
+    // active-environment selection across reloads.
+    let values = std::rc::Rc::new(std::cell::RefCell::new(
+        r#"{"dev":{"base_url":"http://localhost:3000"}}"#.to_string(),
+    ));
+    let values_for_read = std::rc::Rc::clone(&values);
+    let read = move |_root: &str, filename: &str| -> Option<String> {
+        if filename == "environments.json" {
+            Some(values_for_read.borrow().clone())
+        } else {
+            None
+        }
+    };
+    let mut first = load_environment_from_disk(&["/ws"], &read).unwrap();
+    first.set_active(Some("dev".to_string())).unwrap();
+    assert_eq!(first.lookup("base_url"), Some("http://localhost:3000"));
+
+    // User edits the file on disk: base_url changes for `dev`.
+    *values.borrow_mut() = r#"{"dev":{"base_url":"http://localhost:9000"}}"#.to_string();
+    // Reload, mimicking `environment_runtime`'s preserve-active-selection step.
+    let mut second = load_environment_from_disk(&["/ws"], &read).unwrap();
+    second.set_active(Some("dev".to_string())).unwrap();
+    assert_eq!(
+        second.lookup("base_url"),
+        Some("http://localhost:9000"),
+        "reload must pick up the edited value (no on-disk edits require restart)"
+    );
+    assert_eq!(
+        second.active_name(),
+        Some("dev"),
+        "active selection preserved across reloads"
+    );
+}
+
+#[test]
 fn test_lookup_checks_active_environment_before_dotenv() {
     let mut env = EnvironmentManager::load(
         Some(r#"{"dev":{"key":"from-env"}}"#),

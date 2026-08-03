@@ -271,3 +271,11 @@ With multiple developers:
 - Commit after each task or logical group with a Conventional Commit message
 - Stop at any checkpoint to validate the story independently
 - Avoid: vague tasks, same-file conflicts, cross-story dependencies that break independence
+
+---
+
+## Phase 8: Convergence
+
+**Purpose**: Close the single remaining gap between the plan's stated behavior and the implemented code, identified by `/speckit.converge`.
+
+- [x] T045 Re-read the workspace environment files (`environments.json`, `http-client.env.json`, `.env`) on each request dispatch — or expose an explicit reload path — instead of caching the loaded `EnvironmentManager` once per launch (currently `src/lib.rs` `environment_runtime()` early-returns once loaded), per `plan.md` §Storage ("read via `Worktree::read-text-file()` on each resolution (no caching)") and US1/SC-002 instant-switch intent (`partial`)
