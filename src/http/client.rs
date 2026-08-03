@@ -67,7 +67,9 @@ impl NativeHttpRequest {
     /// Errors are strings on the host side; we surface them as
     /// [`ExecutionError::InvalidResponseFormat`] since the request builder only
     /// fails when the required fields are absent (guaranteed by our invariant).
-    pub fn into_zed_request(self) -> Result<zed_extension_api::http_client::HttpRequest, ExecutionError> {
+    pub fn into_zed_request(
+        self,
+    ) -> Result<zed_extension_api::http_client::HttpRequest, ExecutionError> {
         let mut builder = HttpRequestBuilder::new()
             .method(self.method)
             .url(self.url)
@@ -138,7 +140,10 @@ mod tests {
             .body(Some("{\"a\":1}".to_string()))
             .build();
         let native = NativeHttpRequest::try_from(&req).unwrap();
-        assert_eq!(native.headers, vec![("content-type".to_string(), "application/json".to_string())]);
+        assert_eq!(
+            native.headers,
+            vec![("content-type".to_string(), "application/json".to_string())]
+        );
         assert_eq!(native.body, Some(br#"{"a":1}"#.to_vec()));
         assert!(native.follow_redirects);
     }

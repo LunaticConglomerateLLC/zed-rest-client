@@ -16,13 +16,20 @@ pub fn classify(raw: &str) -> ExecutionError {
 
     if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") {
         ExecutionError::TimeoutError(0)
-    } else if lower.contains("dns") || lower.contains("name or service") || lower.contains("resolve") {
+    } else if lower.contains("dns")
+        || lower.contains("name or service")
+        || lower.contains("resolve")
+    {
         ExecutionError::NetworkError("DNS resolution failed".to_string())
-    } else if lower.contains("refused") || lower.contains("connection reset") || lower.contains("econnrefused") {
+    } else if lower.contains("refused")
+        || lower.contains("connection reset")
+        || lower.contains("econnrefused")
+    {
         ExecutionError::NetworkError("connection refused".to_string())
     } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
         ExecutionError::NetworkError("TLS verification failed".to_string())
-    } else if lower.contains("invalid url") || lower.contains("malformed") || lower.contains("url") {
+    } else if lower.contains("invalid url") || lower.contains("malformed") || lower.contains("url")
+    {
         ExecutionError::NetworkError("invalid request URL".to_string())
     } else {
         ExecutionError::NetworkError(raw.to_string())

@@ -44,8 +44,8 @@ pub fn execute_native_limited(
 ) -> Result<HttpResponse, ExecutionError> {
     let zed_request = request.into_zed_request()?;
 
-    let http_response = zed_extension_api::http_client::fetch(&zed_request)
-        .map_err(|raw| classify(&raw))?;
+    let http_response =
+        zed_extension_api::http_client::fetch(&zed_request).map_err(|raw| classify(&raw))?;
 
     let headers = http_response.headers;
 
@@ -99,10 +99,7 @@ pub fn content_type_to_kind(content_type: Option<&str>) -> HttpResponseBodyKind 
         .map(|c| c.split(';').next().unwrap_or("").trim().to_lowercase())
         .unwrap_or_default();
 
-    if essence.ends_with("+json")
-        || essence == "application/json"
-        || essence == "text/json"
-    {
+    if essence.ends_with("+json") || essence == "application/json" || essence == "text/json" {
         HttpResponseBodyKind::Json
     } else if essence.ends_with("+xml") || essence.ends_with("/xml") {
         HttpResponseBodyKind::Xml
@@ -140,14 +137,28 @@ mod tests {
 
     #[test]
     fn content_type_json_variants() {
-        assert_eq!(content_type_to_kind(Some("application/json")), HttpResponseBodyKind::Json);
-        assert_eq!(content_type_to_kind(Some("application/problem+json; charset=utf-8; boundary=xyz")), HttpResponseBodyKind::Json);
+        assert_eq!(
+            content_type_to_kind(Some("application/json")),
+            HttpResponseBodyKind::Json
+        );
+        assert_eq!(
+            content_type_to_kind(Some(
+                "application/problem+json; charset=utf-8; boundary=xyz"
+            )),
+            HttpResponseBodyKind::Json
+        );
     }
 
     #[test]
     fn content_type_xml_and_html() {
-        assert_eq!(content_type_to_kind(Some("application/xml")), HttpResponseBodyKind::Xml);
-        assert_eq!(content_type_to_kind(Some("text/html")), HttpResponseBodyKind::Html);
+        assert_eq!(
+            content_type_to_kind(Some("application/xml")),
+            HttpResponseBodyKind::Xml
+        );
+        assert_eq!(
+            content_type_to_kind(Some("text/html")),
+            HttpResponseBodyKind::Html
+        );
         // +xhtml is XML per structured-suffix rule, not HTML, in this phase.
         assert_eq!(
             content_type_to_kind(Some("application/xhtml+xml")),
@@ -157,7 +168,14 @@ mod tests {
 
     #[test]
     fn content_type_text_and_missing() {
-        assert_eq!(content_type_to_kind(Some("text/plain")), HttpResponseBodyKind::Text);
-        assert_eq!(content_type_to_kind(Some("image/png")), HttpResponseBodyKind::Text, "binary fallback is text placeholder this phase");
+        assert_eq!(
+            content_type_to_kind(Some("text/plain")),
+            HttpResponseBodyKind::Text
+        );
+        assert_eq!(
+            content_type_to_kind(Some("image/png")),
+            HttpResponseBodyKind::Text,
+            "binary fallback is text placeholder this phase"
+        );
     }
 }

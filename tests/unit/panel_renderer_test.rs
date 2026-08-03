@@ -7,13 +7,17 @@
 extern crate zed_rest_client;
 
 use zed_rest_client::{
-    HttpResponse, HttpResponseBodyKind, PanelRenderOptions, ResponsePanelSession, ExecutionStatus,
+    ExecutionStatus, HttpResponse, HttpResponseBodyKind, PanelRenderOptions, ResponsePanelSession,
 };
 
 fn response(status: u16, body: &str) -> HttpResponse {
     HttpResponse::builder()
         .status_code(status)
-        .status_text(if status < 400 { "OK".into() } else { "Error".into() })
+        .status_text(if status < 400 {
+            "OK".into()
+        } else {
+            "Error".into()
+        })
         .body(body.to_string())
         .execution_time_ms(42)
         .request_id("r1".to_string())
@@ -41,7 +45,8 @@ fn status_error_is_colored_red() {
 #[test]
 fn header_rows_render_key_value_pairs() {
     let mut r = response(200, "");
-    r.headers.insert("Content-Type".into(), "application/json".into());
+    r.headers
+        .insert("Content-Type".into(), "application/json".into());
     r.headers.insert("X-Rate-Limit".into(), "100".into());
     let out = zed_rest_client::render_response(&r, &PanelRenderOptions::default());
     assert!(out.contains("application/json"), "{out}");
@@ -53,7 +58,10 @@ fn body_dispatches_by_kind() {
     let mut r = response(200, r#"{"a":1}"#);
     r.body_kind = HttpResponseBodyKind::Json;
     let out = zed_rest_client::render_response(&r, &PanelRenderOptions::default());
-    assert!(out.contains("\x1b[34m{"), "JSON structural token should be blue: {out}");
+    assert!(
+        out.contains("\x1b[34m{"),
+        "JSON structural token should be blue: {out}"
+    );
 }
 
 #[test]

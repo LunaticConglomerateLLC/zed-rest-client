@@ -30,7 +30,10 @@ fn cancel_when_idle_is_graceful_no_op() {
     s.cancel();
     assert_eq!(s.status, ExecutionStatus::Cancelled);
     assert!(!s.is_in_flight);
-    assert!(!s.has_request(), "no request recorded when nothing was in flight");
+    assert!(
+        !s.has_request(),
+        "no request recorded when nothing was in flight"
+    );
 }
 
 #[test]

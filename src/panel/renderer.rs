@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::panel::assets::{painted, CYAN, DIM, GREEN, MAGENTA, BLUE, RED, YELLOW};
+use crate::panel::assets::{painted, BLUE, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW};
 use crate::HttpResponse;
 
 /// Classification of a response body for rendering and saving.
@@ -96,14 +96,20 @@ pub fn render_body_as_plain(body: &str, max_bytes: usize) -> (String, bool) {
 }
 
 /// Render the body by its kind, honoring `PanelRenderOptions`.
-pub fn render_body(body: &str, kind: &HttpResponseBodyKind, show_headers_dummy: bool, max_bytes: usize) -> (String, bool) {
+pub fn render_body(
+    body: &str,
+    kind: &HttpResponseBodyKind,
+    show_headers_dummy: bool,
+    max_bytes: usize,
+) -> (String, bool) {
     let _ = show_headers_dummy;
     let (limited, truncated) = render_body_as_plain(body, max_bytes);
     let rendered = match kind {
         HttpResponseBodyKind::Json => {
             if limited.trim_start().is_empty() {
                 limited
-            } else if limited.trim_start().starts_with('{') || limited.trim_start().starts_with('[') {
+            } else if limited.trim_start().starts_with('{') || limited.trim_start().starts_with('[')
+            {
                 highlight_json(&limited)
             } else {
                 highlight_json_scalar(&limited)
@@ -136,15 +142,23 @@ pub fn render(response: &HttpResponse, options: &PanelRenderOptions) -> String {
         out.push('\n');
     }
 
-    let (body, truncated) = render_body(&response.body, &response.body_kind, options.show_headers, options.max_body_bytes);
+    let (body, truncated) = render_body(
+        &response.body,
+        &response.body_kind,
+        options.show_headers,
+        options.max_body_bytes,
+    );
     out.push_str(&body);
 
     if truncated {
         out.push_str("\n\n");
-        out.push_str(&painted(DIM, &format!(
-            "\u{23f8} body truncated at {} bytes (see Save Response)",
-            options.max_body_bytes
-        )));
+        out.push_str(&painted(
+            DIM,
+            &format!(
+                "\u{23f8} body truncated at {} bytes (see Save Response)",
+                options.max_body_bytes
+            ),
+        ));
     }
 
     out
@@ -184,7 +198,12 @@ pub fn highlight_json(input: &str) -> String {
                 // Keys end with a following ':' (non-colon after whitespace) => cyan; else value => magenta
                 let mut scan = i;
                 let mut is_key = false;
-                while scan < bytes.len() && (bytes[scan] == ' ' || bytes[scan] == '\t' || bytes[scan] == '\n' || bytes[scan] == '\r') {
+                while scan < bytes.len()
+                    && (bytes[scan] == ' '
+                        || bytes[scan] == '\t'
+                        || bytes[scan] == '\n'
+                        || bytes[scan] == '\r')
+                {
                     scan += 1;
                 }
                 if scan < bytes.len() && bytes[scan] == ':' {
@@ -215,7 +234,11 @@ fn highlight_json_scalar(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.len() != input.len() {
         // preserve leading whitespace
-        format!("{}{}", &input[..(input.len() - input.trim_start().len())], painted(BLUE, trimmed))
+        format!(
+            "{}{}",
+            &input[..(input.len() - input.trim_start().len())],
+            painted(BLUE, trimmed)
+        )
     } else {
         painted(BLUE, trimmed)
     }
@@ -294,7 +317,11 @@ mod tests {
     fn sample_response(status: u16, body: &str) -> HttpResponse {
         HttpResponse::builder()
             .status_code(status)
-            .status_text(if status == 200 { "OK".into() } else { "Found".into() })
+            .status_text(if status == 200 {
+                "OK".into()
+            } else {
+                "Found".into()
+            })
             .body(body.to_string())
             .execution_time_ms(123)
             .request_id("id".to_string())
@@ -338,7 +365,8 @@ mod tests {
 
     #[test]
     fn body_dispatch_by_kind() {
-        let (json_out, _) = render_body(r#"{"a":1}"#, &HttpResponseBodyKind::Json, true, 10_485_760);
+        let (json_out, _) =
+            render_body(r#"{"a":1}"#, &HttpResponseBodyKind::Json, true, 10_485_760);
         assert!(json_out.contains("\x1b[34m{"));
         let (xml_out, _) = render_body("<a>x</a>", &HttpResponseBodyKind::Xml, true, 10_485_760);
         assert!(xml_out.contains("\x1b[34m<"));
