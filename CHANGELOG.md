@@ -2,6 +2,34 @@
 
 All notable changes to the zed-rest-client Zed extension.
 
+## [0.4.0] — 2026-08-03
+
+### Added
+
+- **Variables engine** (`src/variables/`) — `{{ name }}` placeholders resolved across URL, headers, body, and `@auth` directive before dispatch
+  - **Environments** — `environments.json` / `http-client.env.json` at the workspace root, switchable via `Set Environment` (active name shown in `Check Tools`); active selection kept in memory per launch (0.1.0 host has no persistence surface)
+  - **`.env` support** — workspace-root `.env` key-value file parsed (comments, quotes, `export` prefix)
+  - **Resolution order (FR-011)** — response captures → active environment → `.env` → process environment (first hit wins), with per-entry provenance logged in a resolution report
+  - **Dynamic generators** — `$guid` (UUIDv4), `$timestamp`, `$datetime [fmt]`, `$randomInt min max`, `$processEnv NAME`, `$dotenv NAME` (clean-room WASM-safe generators)
+  - **Blocking on failure** — undefined/circular/dynamic-arg variables block execution with a redacted report (instead of in-editor squiggles; the 0.1.0 host API has no diagnostics surface)
+  - **Redaction (FR-009)** — environment-like values render as `***` in reports; the transient `Authorization` header is never logged
+- **Response variable capture (US4)** — `@name = response.body.path` declarations extract JSON values (`field`, `arr[0].field`) after successful responses; referenced with `{{ name }}` in later requests; cleared via `Clear Variables`
+- **Auth directives (US5)** — `@auth basic <user> <pass>` → `Authorization: Basic base64(user:pass)`, `@auth bearer <token>` → `Authorization: Bearer <token>`, `@auth none` to suppress; user-written `Authorization` wins
+- **New slash commands** — `set-environment`, `clear-variables`
+- **New error variants** — `UndefinedVariable`, `VariableCycle`, `InvalidEnvironmentFile`, `ExtractionFailure`, `InvalidDynamicArgs`, `InvalidAuthDirective`
+- **`VariableIssue`** — diagnostic-ready shim (unresolved entries with line/column), held for a future host diagnostics API
+
+### Changed
+
+- `RequestExecution::execute` resolves variables before dispatch (blocking on failure) and retains the resolution report for rendering
+- `HttpRequest` gained ordered `captures` and optional `auth` fields (parser strips `@name`/`@auth` lines)
+- `.gitignore` now ignores `environments.json` / `http-client.env.json`
+
+### Known Limitations
+
+- In-editor squiggle diagnostics are not supported by the 0.1.0 host API — unresolved variables surface as terminal-panel errors + redacted report
+- Response-variable captures are keyed to the single active buffer (slash commands carry content, not paths)
+
 ## [0.3.0] — 2026-08-02
 
 ### Added

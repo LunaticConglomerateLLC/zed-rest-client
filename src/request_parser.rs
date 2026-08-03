@@ -87,6 +87,17 @@ pub struct HttpRequest {
     pub variables: HashMap<String, String>,
     /// Stable index assigned after parsing (0-based, assigned by parse_file())
     pub file_number: usize,
+    /// Ordered `@name = response.body.path` capture declarations (T030).
+    ///
+    /// Populated from declaration lines that precede (or trail) the request
+    /// in its block, in source order. Paths are the dotted/`[n]` segments
+    /// after `response.body.`.
+    captures: Vec<crate::variables::response_store::CaptureDef>,
+    /// Optional auth directive from an `@auth` line (US5 / FR-008).
+    ///
+    /// `@auth none` maps to `Some(AuthDirective::None)` so an explicit "none"
+    /// is distinguished from "no directive declared at all".
+    auth: Option<crate::variables::auth::AuthDirective>,
 }
 
 /// Builder for constructing HttpRequest instances
@@ -100,6 +111,8 @@ pub struct HttpRequestBuilder {
     name: Option<String>,
     variables: HashMap<String, String>,
     file_number: Option<usize>,
+    captures: Vec<crate::variables::response_store::CaptureDef>,
+    auth: Option<crate::variables::auth::AuthDirective>,
 }
 
 impl HttpRequestBuilder {
@@ -116,6 +129,8 @@ impl HttpRequestBuilder {
             name: None,
             variables: HashMap::new(),
             file_number: None,
+            captures: Vec::new(),
+            auth: None,
         }
     }
 
@@ -179,7 +194,21 @@ impl HttpRequestBuilder {
             name: self.name,
             variables: self.variables,
             file_number: self.file_number.unwrap_or(0),
+            captures: self.captures,
+            auth: self.auth,
         }
+    }
+
+    /// Register capture declarations for the request (T030).
+    pub fn captures(mut self, captures: Vec<crate::variables::response_store::CaptureDef>) -> Self {
+        self.captures = captures;
+        self
+    }
+
+    /// Set the auth directive parsed from an `@auth` line (US5).
+    pub fn auth(mut self, auth: Option<crate::variables::auth::AuthDirective>) -> Self {
+        self.auth = auth;
+        self
     }
 }
 
@@ -202,6 +231,16 @@ impl HttpRequest {
             HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH => self.body.is_some(),
             _ => true,
         }
+    }
+
+    /// Ordered `@name = response.body.path` capture declarations (US4).
+    pub fn capture_defs(&self) -> &[crate::variables::response_store::CaptureDef] {
+        &self.captures
+    }
+
+    /// Optional auth directive parsed from an `@auth` line (US5).
+    pub fn auth_directive(&self) -> Option<&crate::variables::auth::AuthDirective> {
+        self.auth.as_ref()
     }
 }
 
@@ -340,6 +379,76 @@ impl FileContext {
         nearest
     }
 
+    /// Parse an `@name = response.body.path` declaration line into a capture definition (US4).
+    ///
+    /// Returns `None` for lines that do not follow the declaration grammar:
+    /// `${trimmed}` already stripped of leading `@`. Only `response.body.*`
+    /// sources are accepted in this release; other sources are ignored.
+    fn parse_declaration_line(
+        trimmed: &str,
+    ) -> Option<crate::variables::response_store::CaptureDef> {
+        let body = &trimmed[1..];
+        let (name, rhs) = body.split_once('=')?;
+        let name = name.trim();
+        let rhs = rhs.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let source = rhs.strip_prefix("response.body.")?;
+        if source.is_empty() {
+            return None;
+        }
+        Some(crate::variables::response_store::CaptureDef {
+            name: name.to_string(),
+            path: source.to_string(),
+        })
+    }
+
+    /// Parse an `@auth` line into an [`AuthDirective`] (US5 / FR-008).
+    ///
+    /// Grammar: `@auth basic <username> <password>`, `@auth bearer <token>`,
+    /// `@auth none`. Anything else yields `None` (the line passes through and
+    /// is later dropped as a non-header directive). Values retain any
+    /// `{{variable}}` references for resolution at dispatch time.
+    fn parse_auth_line(trimmed: &str) -> Option<crate::variables::auth::AuthDirective> {
+        let body = trimmed[1..].trim_start();
+        let mut parts = body.split_whitespace();
+        let kind = parts.next()?;
+        if !kind.eq_ignore_ascii_case("auth") {
+            return None;
+        }
+        let scheme = parts.next()?.to_ascii_lowercase();
+        match scheme.as_str() {
+            "none" => {
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::variables::auth::AuthDirective::None)
+            }
+            "basic" => {
+                let username = parts.next()?;
+                let password = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::variables::auth::AuthDirective::Basic {
+                    username: username.to_string(),
+                    password: password.to_string(),
+                })
+            }
+            "bearer" => {
+                let token = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::variables::auth::AuthDirective::Bearer {
+                    token: token.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Parse a request from a single line
     pub fn parse_request_from_line(
         line: &str,
@@ -385,8 +494,40 @@ impl FileContext {
             ));
         }
 
-        // Parse the request line
-        let mut request = Self::parse_request_from_line(lines[0], start_line)?;
+        // First pass: strip declaration lines so they never leak into headers
+        // or body content. `@name = response.body.path` becomes a capture;
+        // `@auth basic …` / `@auth bearer …` / `@auth none` becomes the request's
+        // auth directive. Lines may precede the request line, sit among headers,
+        // or trail the body (quickstart scenarios 7, 10). Non-matching `@...`
+        // lines pass through untouched. Track each surviving line's original
+        // index so reported line numbers stay correct.
+        let mut captures: Vec<crate::variables::response_store::CaptureDef> = Vec::new();
+        let mut auth: Option<crate::variables::auth::AuthDirective> = None;
+        let mut content: Vec<(usize, &str)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('@') {
+                if let Some(def) = Self::parse_declaration_line(trimmed) {
+                    captures.push(def);
+                    continue;
+                }
+                if let Some(directive) = Self::parse_auth_line(trimmed) {
+                    auth = Some(directive);
+                    continue;
+                }
+            }
+            content.push((idx, line));
+        }
+
+        if content.is_empty() {
+            return Err(RequestParseError::InvalidSyntax(
+                "Empty request block".to_string(),
+            ));
+        }
+
+        // Parse the request line at its original position in the block
+        let request_line = start_line + content[0].0;
+        let mut request = Self::parse_request_from_line(content[0].1, request_line)?;
 
         let mut headers: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
@@ -394,9 +535,9 @@ impl FileContext {
         let mut in_body = false;
         let mut body_start = start_line;
 
-        // Parse headers and body
-        for (i, line) in lines.iter().enumerate().skip(1) {
-            let line_number = start_line + i;
+        // Parse headers and body, tracking original line numbers
+        for (_i, (orig_idx, line)) in content.iter().enumerate().skip(1) {
+            let line_number = start_line + orig_idx;
             let trimmed = line.trim();
 
             // Check for blank line separating headers from body
@@ -419,7 +560,9 @@ impl FileContext {
             }
         }
 
-        // Update request with parsed headers and body
+        // Update request with parsed headers, captures, auth and body
+        request.auth = auth;
+        request.captures = captures;
         request.headers = headers;
         request.body = if body_lines.is_empty() {
             None
@@ -427,7 +570,9 @@ impl FileContext {
             Some(body_lines.join("\n"))
         };
 
-        // Update line range to include the entire request block
+        // Update line range to include the entire request block. Computed from
+        // the original (un-stripped) `lines` so stripping `@` declarations does
+        // not shrink the reported range.
         let end_line = if body_lines.is_empty() {
             start_line + lines.len() - 1
         } else {

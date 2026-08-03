@@ -67,7 +67,9 @@ impl NativeHttpRequest {
     /// Errors are strings on the host side; we surface them as
     /// [`ExecutionError::InvalidResponseFormat`] since the request builder only
     /// fails when the required fields are absent (guaranteed by our invariant).
-    pub fn into_zed_request(self) -> Result<zed_extension_api::http_client::HttpRequest, ExecutionError> {
+    pub fn into_zed_request(
+        self,
+    ) -> Result<zed_extension_api::http_client::HttpRequest, ExecutionError> {
         let mut builder = HttpRequestBuilder::new()
             .method(self.method)
             .url(self.url)
@@ -138,7 +140,10 @@ mod tests {
             .body(Some("{\"a\":1}".to_string()))
             .build();
         let native = NativeHttpRequest::try_from(&req).unwrap();
-        assert_eq!(native.headers, vec![("content-type".to_string(), "application/json".to_string())]);
+        assert_eq!(
+            native.headers,
+            vec![("content-type".to_string(), "application/json".to_string())]
+        );
         assert_eq!(native.body, Some(br#"{"a":1}"#.to_vec()));
         assert!(native.follow_redirects);
     }
@@ -162,5 +167,37 @@ mod tests {
         let native = NativeHttpRequest::try_from(&req).unwrap();
         // A valid request must convert without error into the host representation.
         assert!(native.into_zed_request().is_ok());
+    }
+
+    #[test]
+    fn no_follow_requests_use_no_follow_redirect_policy() {
+        let native = NativeHttpRequest {
+            method: ZedMethod::Get,
+            url: "https://example.com".to_string(),
+            headers: vec![],
+            body: None,
+            follow_redirects: false,
+        };
+        let converted = native.into_zed_request().unwrap();
+        match converted.redirect_policy {
+            zed_extension_api::http_client::RedirectPolicy::NoFollow => {}
+            other => panic!("expected NoFollow policy, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn follow_redirects_uses_bounded_follow_policy() {
+        let native = NativeHttpRequest {
+            method: ZedMethod::Get,
+            url: "https://example.com".to_string(),
+            headers: vec![],
+            body: Some(b"payload".to_vec()),
+            follow_redirects: true,
+        };
+        let converted = native.into_zed_request().unwrap();
+        match converted.redirect_policy {
+            zed_extension_api::http_client::RedirectPolicy::FollowLimit(5) => {}
+            other => panic!("expected FollowLimit(5) policy, got {:?}", other),
+        }
     }
 }

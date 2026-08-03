@@ -182,6 +182,118 @@ Place cursor on line 1 → executes `GET /posts/1`
 Place cursor on line 5 → executes `POST /posts`
 Place cursor on line 3 (between `###`) → executes `POST /posts` (nearest)
 
+## Variables & Environments
+
+Requests can reference **variables** in the URL, header values, and body using
+`{{ name }}` syntax. Variables are resolved before dispatch; a variable that
+cannot be resolved **blocks** the request and prints a redacted resolution
+report instead of sending it.
+
+### Environment Files
+
+Create an `environments.json` (or the VSCode REST Client
+`http-client.env.json` convention) at your **workspace root**:
+
+```json
+{
+  "dev": {
+    "base_url": "http://localhost:3000",
+    "api_key": "dev-secret"
+  },
+  "prod": {
+    "base_url": "https://api.example.com"
+  }
+}
+```
+
+Switch the active environment with `Zed REST Client: Set Environment`
+(selecting a name) or `Zed REST Client: Set Environment` with no argument to
+list the available environments. The active environment name appears in
+`Zed REST Client: Check Tools` and is remembered for the current session.
+
+> The 0.1.0 host API has no persistence surface, so the active environment is
+> kept in memory for the extension lifetime (documented deviation).
+
+### `.env` Files
+
+A `.env` file at the workspace root is always loaded:
+
+```bash
+DATABASE_URL=postgres://localhost/app
+SECRET_TOKEN=s3cret
+```
+
+`.env` values are consultable after the active environment in the resolution
+order. Keys are looked up with `{{ DATABASE_URL }}` or the `$dotenv` generator.
+
+### Resolution Order
+
+When a `{{ name }}` is encountered, the first match wins (FR-011):
+
+1. **Response variables** — captured from previous requests in the buffer
+2. **Active environment** — `environments.json` / `http-client.env.json`
+3. **`.env`** — workspace-root `.env` file
+4. **Process environment** — e.g. `{{ HOME }}`
+
+### Dynamic Variables
+
+| Variable          | Description                                              |
+|-------------------|----------------------------------------------------------|
+| `{{ $guid }}`     | Random UUID v4                                           |
+| `{{ $timestamp }}`| Current Unix epoch seconds                                |
+| `{{ $datetime }}` | Current UTC time, ISO-8601 by default                     |
+| `{{ $datetime "dd/MM/yyyy" }}` | Formatted UTC time (strftime)               |
+| `{{ $randomInt 1 100 }}` | Inclusive random integer within `[min, max]`     |
+| `{{ $processEnv PATH }}` | Value of a process environment variable           |
+| `{{ $dotenv SECRET_TOKEN }}` | Value of a workspace `.env` key             |
+
+### Capturing Response Values
+
+Bind a value from a JSON response to a variable with an `@name` declaration,
+then reference it in later requests in the same buffer:
+
+```http
+@token = response.body.token
+POST https://api.example.com/login HTTP/1.1
+Content-Type: application/json
+
+{ "username": "admin", "password": "s3cret" }
+
+###
+
+GET https://api.example.com/profile HTTP/1.1
+Authorization: Bearer {{ token }}
+```
+
+Array indexes are supported: `@first_id = response.body.items[0].id`. Captures
+are held in memory per buffer and discarded on `Zed REST Client: Clear
+Variables`. Executing a request that references a captured variable that has
+not been produced yet blocks with a clear error.
+
+### Authentication
+
+Use an `@auth` directive to add a header without typing it:
+
+```http
+@auth basic {{ username }} {{ password }}
+GET https://api.example.com/account HTTP/1.1
+
+###
+
+@auth bearer {{ token }}
+GET https://api.example.com/me HTTP/1.1
+```
+
+`@auth basic <user> <password>` produces `Authorization: Basic base64(user:pass)`;
+`@auth bearer <token>` produces `Authorization: Bearer <token>`; `@auth none`
+suppresses an inherited header. An explicit `Authorization` header on the
+request takes precedence. Secrets are not echoed: only placeholders and a
+redacted `***` are shown in reports and output.
+
+> **Note on security:** never commit `environments.json`/`http-client.env.json`
+> or `.env` files. Add them to `.gitignore` (`environments.json`,
+> `http-client.env.json`, `.env`).
+
 ## Keyboard Shortcuts
 
 No default keyboard shortcuts are set. Bind them in your `keymap.json`:

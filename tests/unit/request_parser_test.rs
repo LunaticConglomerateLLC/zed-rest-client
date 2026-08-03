@@ -6,6 +6,7 @@
 // Integration test for the library - we need to add this to make types available
 extern crate zed_rest_client;
 
+use zed_rest_client::variables::auth::AuthDirective;
 use zed_rest_client::{CursorPosition, FileContext, HttpMethod, HttpRequest};
 
 /// Test HttpMethod enum variants construction and validation
@@ -684,4 +685,163 @@ fn test_no_requests_message() {
         FileContext::no_requests_message(),
         "No requests found in file."
     );
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Phase 6 (US4, T028): `@name = response.body.path` capture declarations
+// ──────────────────────────────────────────────────────────────────────
+
+/// T028 RED: declaration lines preceding a request register ordered CaptureDefs.
+#[test]
+fn test_parse_capture_decl_before_request() {
+    let lines = vec![
+        "@token = response.body.token",
+        "GET https://api.example.com/login HTTP/1.1",
+    ];
+    let result = FileContext::parse_request_block(&lines, 3);
+    assert!(result.is_ok());
+    let request = result.unwrap();
+    assert_eq!(request.capture_defs().len(), 1);
+    assert_eq!(request.capture_defs()[0].name, "token");
+    assert_eq!(request.capture_defs()[0].path, "token");
+    assert_eq!(request.url, "https://api.example.com/login");
+    assert_eq!(request.line_range.0, 3);
+}
+
+/// T028 RED: dotted paths and `[n]` indices parse into ordered CaptureDefs.
+#[test]
+fn test_parse_capture_decl_with_array_index() {
+    let lines = vec![
+        "@items_id = response.body.items[0].id",
+        "GET https://api.example.com/list HTTP/1.1",
+    ];
+    let result = FileContext::parse_request_block(&lines, 0);
+    assert!(result.is_ok());
+    let request = result.unwrap();
+    let defs = request.capture_defs();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].name, "items_id");
+    assert_eq!(defs[0].path, "items[0].id");
+}
+
+/// T028 RED: declaration lines after the body (quickstart scenario 7 shape).
+#[test]
+fn test_parse_capture_decl_after_body() {
+    let lines = vec![
+        "POST https://api.example.com/login HTTP/1.1",
+        "Content-Type: application/json",
+        "",
+        "{}",
+        "@token = response.body.token",
+    ];
+    let result = FileContext::parse_request_block(&lines, 0);
+    assert!(result.is_ok());
+    let request = result.unwrap();
+    assert_eq!(request.body.as_deref(), Some("{}"));
+    assert_eq!(request.capture_defs().len(), 1);
+    assert_eq!(request.capture_defs()[0].name, "token");
+}
+
+/// T028 RED: parse_file attaches captures per-block; unrelated blocks are clean.
+#[test]
+fn test_parse_file_captures_ordered_per_block() {
+    let content = r#"@token = response.body.token
+POST https://api.example.com/login HTTP/1.1
+
+{}
+
+###
+GET https://api.example.com/profile HTTP/1.1"#;
+
+    let requests = FileContext::parse_file(content);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].capture_defs().len(), 1);
+    assert_eq!(requests[0].capture_defs()[0].name, "token");
+    assert!(requests[1].capture_defs().is_empty());
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Phase 7 (US5, T034): `@auth` directive parsing
+// ──────────────────────────────────────────────────────────────────────
+
+/// T034 RED: `@auth basic <user> <pass>` (with variables) parses into a Basic
+/// directive whose credentials keep their `{{...}}` refs for dispatch-time
+/// resolution.
+#[test]
+fn test_parse_auth_basic_directive() {
+    let lines = vec![
+        "@auth basic {{username}} {{password}}",
+        "GET https://api.example.com/secure HTTP/1.1",
+    ];
+    let result = FileContext::parse_request_block(&lines, 0);
+    assert!(result.is_ok());
+    let request = result.unwrap();
+    let auth = request.auth_directive().expect("basic directive expected");
+    match auth {
+        AuthDirective::Basic { username, password } => {
+            assert_eq!(username, "{{username}}");
+            assert_eq!(password, "{{password}}");
+        }
+        _ => panic!("expected AuthDirective::Basic"),
+    }
+}
+
+/// T034 RED: `@auth bearer <token>` produces a Bearer directive.
+#[test]
+fn test_parse_auth_bearer_directive() {
+    let lines = vec![
+        "@auth bearer {{token}}",
+        "GET https://api.example.com/me HTTP/1.1",
+    ];
+    let request = FileContext::parse_request_block(&lines, 0).expect("parse ok");
+    match request.auth_directive().expect("bearer directive expected") {
+        AuthDirective::Bearer { token } => {
+            assert_eq!(token, "{{token}}");
+        }
+        _ => panic!("expected AuthDirective::Bearer"),
+    }
+}
+
+/// T034 RED: `@auth none` maps to the explicit `None` scheme (distinct from a
+/// block that declares no `@auth` at all).
+#[test]
+fn test_parse_auth_none_directive() {
+    let lines = vec!["@auth none", "GET https://api.example.com/open HTTP/1.1"];
+    let request = FileContext::parse_request_block(&lines, 0).expect("parse ok");
+    assert!(matches!(
+        request.auth_directive(),
+        Some(AuthDirective::None)
+    ));
+}
+
+/// T034 RED: a request without any `@auth` line has no directive.
+#[test]
+fn test_missing_auth_line_yields_no_directive() {
+    let lines = vec!["GET https://api.example.com/plain HTTP/1.1"];
+    let request = FileContext::parse_request_block(&lines, 0).expect("parse ok");
+    assert!(request.auth_directive().is_none());
+}
+
+/// T034 RED: a bare `@auth` with no scheme yields an `InvalidSyntax` parse
+/// error instead of silently swallowing the request line.
+#[test]
+fn test_malformed_auth_line_surfaces_parse_error() {
+    let lines = vec!["@auth", "GET https://api.example.com/x HTTP/1.1"];
+    let result = FileContext::parse_request_block(&lines, 0);
+    let err = result.unwrap_err();
+    assert!(matches!(
+        err,
+        zed_rest_client::RequestParseError::InvalidSyntax(_)
+    ));
+}
+
+/// T034 RED: an unknown `@auth` scheme (e.g. `apikey`) does not parse as a
+/// directive; the block fails rather than silently dropping the line.
+#[test]
+fn test_unknown_auth_scheme_surfaces_parse_error() {
+    let lines = vec![
+        "@auth apikey abc123",
+        "GET https://api.example.com/x HTTP/1.1",
+    ];
+    assert!(FileContext::parse_request_block(&lines, 0).is_err());
 }

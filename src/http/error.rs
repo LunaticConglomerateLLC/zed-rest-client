@@ -16,13 +16,20 @@ pub fn classify(raw: &str) -> ExecutionError {
 
     if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") {
         ExecutionError::TimeoutError(0)
-    } else if lower.contains("dns") || lower.contains("name or service") || lower.contains("resolve") {
+    } else if lower.contains("dns")
+        || lower.contains("name or service")
+        || lower.contains("resolve")
+    {
         ExecutionError::NetworkError("DNS resolution failed".to_string())
-    } else if lower.contains("refused") || lower.contains("connection reset") || lower.contains("econnrefused") {
+    } else if lower.contains("refused")
+        || lower.contains("connection reset")
+        || lower.contains("econnrefused")
+    {
         ExecutionError::NetworkError("connection refused".to_string())
     } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
         ExecutionError::NetworkError("TLS verification failed".to_string())
-    } else if lower.contains("invalid url") || lower.contains("malformed") || lower.contains("url") {
+    } else if lower.contains("invalid url") || lower.contains("malformed") || lower.contains("url")
+    {
         ExecutionError::NetworkError("invalid request URL".to_string())
     } else {
         ExecutionError::NetworkError(raw.to_string())
@@ -79,5 +86,39 @@ mod tests {
             classify("some unexpected transport failure code"),
             ExecutionError::NetworkError(_)
         ));
+    }
+
+    #[test]
+    fn classifies_name_or_service_as_dns() {
+        match classify("getaddrinfo failed: Name or service not known") {
+            ExecutionError::NetworkError(msg) if msg == "DNS resolution failed" => {}
+            other => panic!("expected DNS network error, got {:?}", other),
+        }
+        assert!(matches!(
+            classify("unable to resolve host github.com"),
+            ExecutionError::NetworkError(_)
+        ));
+    }
+
+    #[test]
+    fn classifies_connection_reset() {
+        match classify("connection reset by peer") {
+            ExecutionError::NetworkError(msg) if msg == "connection refused" => {}
+            other => panic!("expected refused network error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn classifies_invalid_and_malformed_urls() {
+        for raw in [
+            "invalid url: not-a-url",
+            "malformed url returned",
+            "builder error: invalid request URL",
+        ] {
+            match classify(raw) {
+                ExecutionError::NetworkError(msg) if msg == "invalid request URL" => {}
+                other => panic!("expected URL network error for {raw:?}, got {:?}", other),
+            }
+        }
     }
 }

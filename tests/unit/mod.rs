@@ -9,3 +9,8 @@ mod panel_renderer_test;
 mod request_parser_test;
 mod response_formatter_test;
 mod save_response_test;
+mod variables_auth_test;
+mod variables_dynamic_test;
+mod variables_environment_test;
+mod variables_resolver_test;
+mod variables_response_store_test;

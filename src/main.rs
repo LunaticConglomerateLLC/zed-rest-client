@@ -13,3 +13,11 @@ fn main() {
     println!("This extension runs as a Zed WASM module, not as a standalone binary.");
     println!("See src/lib.rs for the extension implementation.");
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn main_shim_prints_extension_banner() {
+        super::main();
+    }
+}
