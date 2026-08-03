@@ -389,4 +389,95 @@ mod tests {
         assert!(out.contains("\x1b[36m\"name\"\x1b[0m"));
         assert!(out.contains("\x1b[35m\"zed\"\x1b[0m"));
     }
+
+    #[test]
+    fn json_escape_sequences_do_not_break_scanning() {
+        let out = highlight_json(r#"{"msg":"say \"hi\" \n \"bye\"","n":1}"#);
+        assert!(out.contains("\u{1b}[35m\"say \\\"hi\\\" \\n \\\"bye\\\"\"\u{1b}[0m"));
+    }
+
+    #[test]
+    fn unquoted_content_passes_through() {
+        assert_eq!(highlight_json("just text"), "just text");
+        assert_eq!(highlight_json("abc123"), "abc123");
+    }
+
+    #[test]
+    fn scalar_json_uses_blue_highlighting() {
+        let (out, _) = render_body("true", &HttpResponseBodyKind::Json, true, 10_485_760);
+        assert!(out.starts_with("\u{1b}[34mtrue\u{1b}[0m"));
+    }
+
+    #[test]
+    fn scalar_preserves_leading_whitespace() {
+        let (out, _) = render_body("  42", &HttpResponseBodyKind::Json, true, 10_485_760);
+        assert!(out.starts_with("  \u{1b}[34m42\u{1b}[0m"));
+    }
+
+    #[test]
+    fn empty_json_body_stays_empty() {
+        let (out, _) = render_body("   \n  ", &HttpResponseBodyKind::Json, true, 10_485_760);
+        assert_eq!(out, "   \n  ");
+    }
+
+    #[test]
+    fn status_color_falls_back_to_cyan_outside_ranges() {
+        let r = sample_response(99, "");
+        assert!(format_status_line(&r, true).contains("\u{1b}[36m"));
+        let r6 = sample_response(600, "");
+        assert!(format_status_line(&r6, true).contains("\u{1b}[36m"));
+    }
+
+    #[test]
+    fn tagged_attrs_quote_chars_are_magenta() {
+        let out = highlight_xml("<a href=\"https://x\" lang='en'>text</a>");
+        assert!(
+            out.contains("\u{1b}[35m\"\u{1b}[0mhttps://x\u{1b}[35m\"\u{1b}[0m"),
+            "got: {out}"
+        );
+        assert!(out.contains("\u{1b}[35m'\u{1b}[0men\u{1b}[35m'\u{1b}[0m"));
+    }
+
+    #[test]
+    fn html_with_self_closed_tag_renders() {
+        let out = highlight_html("<img src=\"/a.png\" />");
+        assert!(out.contains("\u{1b}[35m\"\u{1b}[0m/a.png\u{1b}[35m\"\u{1b}[0m"));
+    }
+
+    #[test]
+    fn plain_body_is_unmodified() {
+        let (out, truncated) = render_body("hello", &HttpResponseBodyKind::Text, true, 10_485_760);
+        assert_eq!(out, "hello");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn binary_body_placeholder_reports_size() {
+        let (out, _) = render_body("abc", &HttpResponseBodyKind::Binary, true, 10_485_760);
+        assert!(out.contains("Binary content (3 bytes)"));
+    }
+
+    #[test]
+    fn body_capped_by_chars_when_exceeding_cap() {
+        let (out, truncated) = render_body_as_plain("abcdef", 3);
+        assert_eq!(out, "abc");
+        assert!(truncated);
+        let (exact, t_exact) = render_body_as_plain("abcdef", 6);
+        assert_eq!(exact, "abcdef");
+        assert!(!t_exact);
+    }
+
+    #[test]
+    fn render_hides_headers_when_disabled() {
+        let mut h = HashMap::new();
+        h.insert("X-A".to_string(), "1".to_string());
+        let mut r = sample_response(200, "");
+        r.headers = h;
+        let opts = PanelRenderOptions {
+            show_headers: false,
+            ..PanelRenderOptions::default()
+        };
+        let out = render(&r, &opts);
+        assert!(!out.contains("X-A"));
+    }
 }

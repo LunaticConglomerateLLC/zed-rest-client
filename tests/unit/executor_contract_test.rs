@@ -284,3 +284,114 @@ fn auth_undefined_credential_blocks_execution() {
         .expect_err("undefined credential must block execution");
     assert!(matches!(err, ExecutionError::UndefinedVariable(_)));
 }
+
+/// A disabled `@auth none` directive must resolve to no header at all
+/// (pass-through branch of the directive matcher).
+#[test]
+fn auth_none_directive_produces_no_header() {
+    let scopes: ResolutionScopes<'static> = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: None,
+    };
+    let request = HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url("https://example.com".to_string())
+        .auth(Some(AuthDirective::None))
+        .build();
+
+    let (resolved, report) = resolve_request(&request, &scopes);
+    assert!(!report.is_failed());
+    assert!(resolved.headers.is_empty());
+}
+
+/// A Basic directive whose credentials do not resolve must skip the header
+/// entirely rather than emit a malformed `Authorization` value.
+#[test]
+fn auth_basic_missing_credential_skips_header() {
+    let scopes: ResolutionScopes<'static> = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: None,
+    };
+    let request = HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url("https://example.com".to_string())
+        .auth(Some(AuthDirective::Basic {
+            username: "{{user}}".to_string(),
+            password: "s3cret".to_string(),
+        }))
+        .build();
+
+    let (resolved, report) = resolve_request(&request, &scopes);
+    assert!(report.is_failed());
+    assert!(resolved.headers.is_empty());
+}
+
+/// A Basic directive whose *resolved* credentials are non-ASCII trips the
+/// RFC-4648 header builder; the failure is recorded as a synthetic `auth`
+/// entry in the report and blocks execution (FR-008).
+#[test]
+fn auth_basic_non_ascii_creds_record_failed_auth_entry() {
+    let mut env = EnvironmentManager::load(
+        Some(r#"{"dev":{"user":"user\u00e9","pass":"s\u00e9cret"}}"#),
+        Default::default(),
+    )
+    .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let request = HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url("https://example.com".to_string())
+        .auth(Some(AuthDirective::Basic {
+            username: "{{user}}".to_string(),
+            password: "{{pass}}".to_string(),
+        }))
+        .build();
+
+    let (_, report) = resolve_request(&request, &scopes);
+    assert!(report.is_failed());
+    let failed = report.first_failure().expect("auth failure recorded");
+    assert_eq!(failed.name, "auth");
+
+    let mut exec = RequestExecution::new(request);
+    let err = exec
+        .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
+        .expect_err("non-ASCII basic creds must block execution");
+    assert!(matches!(err, ExecutionError::UndefinedVariable(_)));
+}
+
+/// A dynamic variable with malformed arguments surfaces as
+/// `InvalidDynamicArgs` (the Dynamic branch of `blocking_error`).
+#[test]
+fn dynamic_failure_surfaces_as_invalid_dynamic_args() {
+    let scopes: ResolutionScopes<'static> = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: None,
+    };
+    let mut exec = RequestExecution::new(get("https://example.com/{{$randomInt a b}}"));
+
+    let err = exec
+        .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
+        .expect_err("failing dynamic args must block execution");
+    assert!(matches!(err, ExecutionError::InvalidDynamicArgs(_)));
+    assert!(exec.is_failed());
+}
+
+/// `is_successful` is only true once execution completes; pending and failed
+/// executions report false.
+#[test]
+fn is_successful_is_false_for_pending_and_failed() {
+    let mut exec = RequestExecution::new(get("https://example.com"));
+    assert!(!exec.is_successful());
+    assert!(!exec.is_failed());
+
+    let _ = exec.execute(ExecutionMode::Cli.as_str(), 1024, None);
+    assert!(!exec.is_successful());
+    assert!(exec.is_failed());
+}

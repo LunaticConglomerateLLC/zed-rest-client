@@ -48,28 +48,39 @@ pub fn execute_native_limited(
         zed_extension_api::http_client::fetch(&zed_request).map_err(|raw| classify(&raw))?;
 
     let headers = http_response.headers;
+    let engine_response = build_engine_response(headers, http_response.body, body_limit);
 
+    Ok(engine_response.into_http_response(execution_time_ms, request_id))
+}
+
+/// Build an [`EngineResponse`] from host-returned headers and body bytes.
+///
+/// Pure and deterministic: no host I/O, so it can be exercised directly by unit
+/// tests (the network boundary lives entirely in [`execute_native_limited`]).
+pub fn build_engine_response(
+    headers: Vec<(String, String)>,
+    body_bytes: Vec<u8>,
+    body_limit: usize,
+) -> EngineResponse {
     let content_type = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.clone());
 
-    let mut body_bytes = http_response.body;
+    let mut body_bytes = body_bytes;
     let truncated = body_bytes.len() > body_limit;
     if truncated {
         body_bytes.truncate(body_limit);
     }
 
-    let engine_response = EngineResponse {
+    EngineResponse {
         status_code: 200,
         status_text: "OK".to_string(),
         headers,
         body_bytes,
         body_kind: content_type_to_kind(content_type.as_deref()),
         truncated,
-    };
-
-    Ok(engine_response.into_http_response(execution_time_ms, request_id))
+    }
 }
 
 /// Response body bytes carried across the host boundary, with kind + truncation.
@@ -177,5 +188,61 @@ mod tests {
             HttpResponseBodyKind::Text,
             "binary fallback is text placeholder this phase"
         );
+        assert_eq!(content_type_to_kind(None), HttpResponseBodyKind::Text);
+        assert_eq!(
+            content_type_to_kind(Some("application/vnd.api+json")),
+            HttpResponseBodyKind::Json
+        );
+        assert_eq!(
+            content_type_to_kind(Some("text/html; charset=utf-8")),
+            HttpResponseBodyKind::Html
+        );
+    }
+
+    #[test]
+    fn build_engine_response_detects_content_type_case_insensitively() {
+        let headers = vec![
+            ("content-type".to_string(), "Application/JSON".to_string()),
+            ("X-Rate-Limit".to_string(), "42".to_string()),
+        ];
+        let resp = build_engine_response(headers.clone(), b"{\"a\":1}".to_vec(), usize::MAX);
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.status_text, "OK");
+        assert_eq!(resp.headers, headers);
+        assert_eq!(resp.body_kind, HttpResponseBodyKind::Json);
+        assert!(!resp.truncated);
+        assert_eq!(resp.body_bytes, b"{\"a\":1}".to_vec());
+    }
+
+    #[test]
+    fn build_engine_response_truncates_oversized_body() {
+        let resp = build_engine_response(vec![], b"0123456789abcdef".to_vec(), 8);
+        assert!(resp.truncated);
+        assert_eq!(resp.body_bytes, b"01234567".to_vec());
+
+        let exact = build_engine_response(vec![], b"01234567".to_vec(), 8);
+        assert!(!exact.truncated);
+        assert_eq!(exact.body_bytes, b"01234567".to_vec());
+    }
+
+    #[test]
+    fn into_http_response_maps_everything() {
+        let resp = EngineResponse {
+            status_code: 200,
+            status_text: "OK".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body_bytes: b"hello \xff world".to_vec(),
+            body_kind: HttpResponseBodyKind::Text,
+            truncated: true,
+        };
+        let http = resp.into_http_response(12, "3:1".to_string());
+        assert_eq!(http.status_code, 200);
+        assert_eq!(http.status_text, "OK");
+        assert_eq!(http.execution_time_ms, 12);
+        assert_eq!(http.request_id, "3:1");
+        assert!(http.truncated);
+        assert!(http.body.contains("hello"));
+        let ct = http.headers.get("Content-Type").map(|v| v.as_str());
+        assert_eq!(ct, Some("text/plain"));
     }
 }

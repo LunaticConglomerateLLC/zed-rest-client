@@ -200,3 +200,43 @@ fn test_error_types_are_distinct() {
     // Verify they are different types by checking their display output differs
     assert_ne!(format!("{}", parse_error), format!("{}", execution_error));
 }
+
+/// Test Display implementation for remaining ExecutionError variants
+#[test]
+fn test_execution_error_display_remaining_variants() {
+    let unsupported = ExecutionError::UnsupportedMethod("PROPPATCH".to_string());
+    assert!(unsupported.to_string().contains("PROPPATCH"));
+    assert!(unsupported.to_string().contains("not supported"));
+
+    let tool_failed = ExecutionError::ToolExecutionFailed("exit 1".to_string());
+    assert!(tool_failed.to_string().contains("exit 1"));
+
+    let timeout = ExecutionError::TimeoutError(5000);
+    assert!(timeout.to_string().contains("5000"));
+
+    let auth = ExecutionError::AuthorizationError("401".to_string());
+    assert!(auth.to_string().contains("401"));
+
+    let undefined = ExecutionError::UndefinedVariable("TOKEN".to_string());
+    assert!(undefined.to_string().contains("TOKEN"));
+    assert!(undefined.to_string().contains("not defined"));
+
+    let cycle = ExecutionError::VariableCycle("A".to_string());
+    assert!(cycle.to_string().contains("Circular"));
+
+    let bad_env = ExecutionError::InvalidEnvironmentFile("not JSON".to_string());
+    assert!(bad_env.to_string().contains("Invalid environment file"));
+    assert!(bad_env.to_string().contains("not JSON"));
+
+    let extraction = ExecutionError::ExtractionFailure("a.b.c".to_string());
+    assert!(extraction.to_string().contains("a.b.c"));
+
+    let dynamic = ExecutionError::InvalidDynamicArgs("$datetime needs format args".to_string());
+    assert!(dynamic.to_string().contains("$datetime"));
+
+    let auth_directive = ExecutionError::InvalidAuthDirective("bad scheme".to_string());
+    assert!(auth_directive
+        .to_string()
+        .contains("Invalid @auth directive"));
+    assert!(auth_directive.to_string().contains("bad scheme"));
+}

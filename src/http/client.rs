@@ -168,4 +168,36 @@ mod tests {
         // A valid request must convert without error into the host representation.
         assert!(native.into_zed_request().is_ok());
     }
+
+    #[test]
+    fn no_follow_requests_use_no_follow_redirect_policy() {
+        let native = NativeHttpRequest {
+            method: ZedMethod::Get,
+            url: "https://example.com".to_string(),
+            headers: vec![],
+            body: None,
+            follow_redirects: false,
+        };
+        let converted = native.into_zed_request().unwrap();
+        match converted.redirect_policy {
+            zed_extension_api::http_client::RedirectPolicy::NoFollow => {}
+            other => panic!("expected NoFollow policy, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn follow_redirects_uses_bounded_follow_policy() {
+        let native = NativeHttpRequest {
+            method: ZedMethod::Get,
+            url: "https://example.com".to_string(),
+            headers: vec![],
+            body: Some(b"payload".to_vec()),
+            follow_redirects: true,
+        };
+        let converted = native.into_zed_request().unwrap();
+        match converted.redirect_policy {
+            zed_extension_api::http_client::RedirectPolicy::FollowLimit(5) => {}
+            other => panic!("expected FollowLimit(5) policy, got {:?}", other),
+        }
+    }
 }

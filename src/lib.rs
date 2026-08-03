@@ -566,3 +566,187 @@ impl ZedRestClientExtension {
 }
 
 zed::register_extension!(ZedRestClientExtension);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed::Extension;
+
+    fn command(name: &str) -> zed::SlashCommand {
+        zed::SlashCommand {
+            name: name.to_string(),
+            description: String::new(),
+            tooltip_text: String::new(),
+            requires_argument: false,
+        }
+    }
+
+    fn extension() -> super::ZedRestClientExtension {
+        super::ZedRestClientExtension::new()
+    }
+
+    #[test]
+    fn unknown_command_is_an_error() {
+        let ext = extension();
+        let result = ext.run_slash_command(command("nope"), vec![], None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("unknown command"));
+        assert!(err.contains("nope"));
+    }
+
+    #[test]
+    fn clear_variables_reports_success() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("clear-variables"), vec![], None)
+            .unwrap();
+        assert_eq!(output.text, "Cleared response variables.");
+    }
+
+    #[test]
+    fn cancel_request_with_nothing_in_flight() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("cancel-request"), vec![], None)
+            .unwrap();
+        assert_eq!(output.text, "Cancelled current request.");
+    }
+
+    #[test]
+    fn cancel_request_marks_in_flight_cancelled() {
+        let ext = extension();
+        ext.panel_session.lock().unwrap().begin(request_fixture());
+        let output = ext
+            .run_slash_command(command("cancel-request"), vec![], None)
+            .unwrap();
+        assert_eq!(output.text, "Cancelled current request.");
+        let session = ext.panel_session.lock().unwrap();
+        assert!(session.last_cancelled);
+        assert_eq!(session.status, ExecutionStatus::Cancelled);
+    }
+
+    #[test]
+    fn save_response_without_a_response() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("save-response"), vec![], None)
+            .unwrap();
+        assert_eq!(output.text, "No response to save — send a request first.");
+    }
+
+    #[test]
+    fn save_response_emits_body_and_filename() {
+        let ext = extension();
+        let response = crate::response_formatter::HttpResponse::builder()
+            .status_text("OK".to_string())
+            .body("{\"ok\":true}".to_string())
+            .body_kind(crate::HttpResponseBodyKind::Json)
+            .build();
+        ext.panel_session.lock().unwrap().complete(response);
+        let output = ext
+            .run_slash_command(command("save-response"), vec![], None)
+            .unwrap();
+        assert!(output.text.contains("Save response body to"));
+        assert!(output.text.contains(".json"));
+        assert!(output.text.contains("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn send_request_without_content_returns_prompt() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("send-request"), vec![], None)
+            .unwrap();
+        assert!(output.text.contains("Enter a request and re-run."));
+    }
+
+    #[test]
+    fn send_request_with_empty_file_returns_prompt() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("send-request"), vec!["".to_string()], None)
+            .unwrap();
+        assert!(output.text.contains("Enter a request and re-run."));
+    }
+
+    #[test]
+    fn send_request_undefined_variable_fails_before_io() {
+        let ext = extension();
+        let file = "GET https://example.com/{{API_KEY}}\n\n".to_string();
+        let output = ext
+            .run_slash_command(command("send-request"), vec![file], None)
+            .unwrap();
+        assert!(output.text.contains("Error:"));
+        assert!(output.text.contains("API_KEY"));
+        assert!(output.sections.len() == 1);
+    }
+
+    #[test]
+    fn set_environment_with_no_environments_lists_hint() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("set-environment"), vec![], None)
+            .unwrap();
+        assert!(output.text.contains("No environments found"));
+    }
+
+    #[test]
+    fn set_environment_unknown_name_errors() {
+        let ext = extension();
+        let result =
+            ext.run_slash_command(command("set-environment"), vec!["prod".to_string()], None);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("prod"));
+    }
+
+    #[test]
+    fn set_environment_lists_and_activates() {
+        let ext = extension();
+        {
+            let mut matrix = ext.environment.lock().unwrap();
+            let mut loaded = variables::environment::EnvironmentManager::load(
+                Some(r#"{"prod":{"API_KEY":"xyz"}}"#),
+                variables::environment::FileSource::EnvironmentsJson,
+            )
+            .unwrap();
+            loaded.set_active(Some("prod".to_string())).unwrap();
+            *matrix = loaded;
+        }
+        let listed = ext
+            .run_slash_command(command("set-environment"), vec![], None)
+            .unwrap();
+        assert!(listed.text.contains("prod"));
+        assert!(listed.text.contains("*"));
+
+        let activated = ext
+            .run_slash_command(command("set-environment"), vec!["prod".to_string()], None)
+            .unwrap();
+        assert_eq!(activated.text, "Current Environment: prod");
+    }
+
+    #[test]
+    fn re_run_without_last_request_returns_prompt() {
+        let ext = extension();
+        let output = ext
+            .run_slash_command(command("re-run"), vec![], None)
+            .unwrap();
+        assert!(output.text.contains("Enter a request and re-run."));
+    }
+
+    #[test]
+    fn re_run_failing_request_reports_error() {
+        let ext = extension();
+        let request = request_parser::HttpRequestBuilder::new()
+            .method(request_parser::HttpMethod::GET)
+            .url("https://example.com/{{TOKEN}}".to_string())
+            .name(Some("with token".to_string()))
+            .build();
+        ext.panel_session.lock().unwrap().begin(request);
+        let output = ext
+            .run_slash_command(command("re-run"), vec![], None)
+            .unwrap();
+        assert!(output.text.contains("Error:"));
+        assert!(output.text.contains("TOKEN"));
+    }
+}
