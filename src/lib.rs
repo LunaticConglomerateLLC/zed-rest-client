@@ -35,12 +35,14 @@ mod request_parser;
 mod response_formatter;
 pub mod variables;
 
+use crate::variables::resolver::ResolutionScopes;
+use std::ops::Deref;
 use zed_extension_api as zed;
 
 // Re-export main types for external use if needed
 pub use config::{EngineConfig, ExecutionMode, PanelConfig};
 pub use error_handler::{ExecutionError, RequestParseError};
-pub use executor::RequestExecution;
+pub use executor::{resolve_request, RequestExecution};
 pub use http::client::NativeHttpRequest;
 pub use panel::renderer::{HttpResponseBodyKind, PanelRenderOptions};
 pub use panel::session::ResponsePanelSession;
@@ -259,13 +261,19 @@ impl zed::Extension for ZedRestClientExtension {
 
                 let config = self.engine_config(worktree);
                 let body_limit = config.max_body_bytes;
+                let environment = self.environment.lock().unwrap();
+                let scopes = ResolutionScopes {
+                    response_store: None,
+                    file_key: None,
+                    environment: Some(environment.deref()),
+                };
                 let mut out = String::new();
                 let mut last_status = ExecutionStatus::Pending;
 
                 for request in &requests {
                     let mut exec = RequestExecution::new(request.clone());
                     self.panel_session.lock().unwrap().begin(request.clone());
-                    match exec.execute(config.execution_mode.as_str(), body_limit) {
+                    match exec.execute(config.execution_mode.as_str(), body_limit, Some(&scopes)) {
                         Ok(()) => {
                             let response = exec.response.as_ref().unwrap().clone();
                             self.panel_session
@@ -281,40 +289,30 @@ impl zed::Extension for ZedRestClientExtension {
                         Err(e) => {
                             self.panel_session.lock().unwrap().fail(e.clone());
                             out.push_str(&format!("Error: {}\n", e));
+                            // T022: surface the redacted resolution report so the
+                            // user can see which variable failed and why.
+                            if let Some(report) = &exec.resolution_report {
+                                out.push_str(&report.render());
+                            }
                             last_status = ExecutionStatus::Failed;
                         }
                     }
                 }
 
+                let summary_label = if out.is_empty() {
+                    "0 responses".to_string()
+                } else {
+                    format!("{} responses", last_status)
+                };
+
                 let section = zed::SlashCommandOutputSection {
                     range: (0..out.len()).into(),
-                    label: format!("{} responses", last_status),
+                    label: summary_label,
                 };
 
                 Ok(zed::SlashCommandOutput {
                     text: out,
                     sections: vec![section],
-                })
-            }
-            "panel" => {
-                let session = self.panel_session.lock().unwrap();
-                let mut out = String::new();
-                out.push_str(&format!("Status: {}\n", session.status));
-                if let Some(req) = session.last_request() {
-                    out.push_str(&format!("Request: {} {}\n", req.method, req.url));
-                }
-                if let Some(resp) = &session.response {
-                    out.push_str(&format!(
-                        "Response: HTTP {} {} · {}ms\n",
-                        resp.status_code, resp.status_text, resp.execution_time_ms
-                    ));
-                }
-                if let Some(err) = &session.last_error {
-                    out.push_str(&format!("Last error: {}\n", err));
-                }
-                Ok(zed::SlashCommandOutput {
-                    text: out,
-                    sections: vec![],
                 })
             }
             "cancel-request" => {
@@ -339,7 +337,13 @@ impl zed::Extension for ZedRestClientExtension {
                 self.panel_session.lock().unwrap().begin(last.clone());
                 let config = self.engine_config(worktree);
                 let body_limit = config.max_body_bytes;
-                match exec.execute(config.execution_mode.as_str(), body_limit) {
+                let environment = self.environment.lock().unwrap();
+                let scopes = ResolutionScopes {
+                    response_store: None,
+                    file_key: None,
+                    environment: Some(environment.deref()),
+                };
+                match exec.execute(config.execution_mode.as_str(), body_limit, Some(&scopes)) {
                     Ok(()) => {
                         let response = exec.response.as_ref().unwrap().clone();
                         self.panel_session
@@ -355,8 +359,13 @@ impl zed::Extension for ZedRestClientExtension {
                     }
                     Err(e) => {
                         self.panel_session.lock().unwrap().fail(e.clone());
+                        let mut text = format!("Error: {}\n", e);
+                        // T022: render the redacted resolution report on failure.
+                        if let Some(report) = &exec.resolution_report {
+                            text.push_str(&report.render());
+                        }
                         Ok(zed::SlashCommandOutput {
-                            text: format!("Error: {}\n", e),
+                            text,
                             sections: vec![],
                         })
                     }
@@ -436,6 +445,10 @@ impl ZedRestClientExtension {
         Ok(())
     }
 
+    /// Build the resolution scopes for the current file/execution.
+    ///
+    /// Carries the environment manager (never `None` once loaded) and — once
+    /// response-store wiring lands (US4) — the per-file response variables.
     fn engine_config(&self, worktree: Option<&zed::Worktree>) -> EngineConfig {
         EngineConfig::from_settings(
             self.settings_u64(worktree, "timeoutMs"),

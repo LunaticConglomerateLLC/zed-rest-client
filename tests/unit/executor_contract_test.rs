@@ -6,22 +6,26 @@
 
 extern crate zed_rest_client;
 
+use zed_rest_client::variables::environment::EnvironmentManager;
+use zed_rest_client::variables::resolver::ResolutionScopes;
 use zed_rest_client::{
-    ExecutionError, ExecutionMode, ExecutionStatus, HttpMethod, HttpRequest, NativeHttpRequest,
-    RequestExecution,
+    resolve_request, ExecutionError, ExecutionMode, ExecutionStatus, HttpMethod, HttpRequest,
+    NativeHttpRequest, RequestExecution,
 };
 
 /// Build a minimal GET `HttpRequest`.
 fn get(url: &str) -> HttpRequest {
-    HttpRequest::builder().method(HttpMethod::GET).url(url.to_string()).build()
+    HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url(url.to_string())
+        .build()
 }
 
 /// A GET request must convert to a valid native host request without error.
 #[test]
 fn native_request_builds_for_get() {
     let request = get("https://httpbin.org/get");
-    let native = NativeHttpRequest::try_from(&request)
-        .expect("supported GET method must convert");
+    let native = NativeHttpRequest::try_from(&request).expect("supported GET method must convert");
     assert!(native.into_zed_request().is_ok());
 }
 
@@ -47,7 +51,9 @@ fn headers_and_body_round_trip() {
     request.body = Some("{\"a\":1}".to_string());
 
     let native = NativeHttpRequest::try_from(&request).expect("POST converts");
-    assert!(native.headers.contains(&("content-type".to_string(), "application/json".to_string())));
+    assert!(native
+        .headers
+        .contains(&("content-type".to_string(), "application/json".to_string())));
     assert_eq!(native.body, Some(br#"{"a":1}"#.to_vec()));
 }
 
@@ -66,7 +72,7 @@ fn post_without_body_builds_valid_request() {
 fn cli_mode_falls_back_to_tool_not_installed() {
     let mut exec = RequestExecution::new(get("https://httpbin.org/get"));
     let err = exec
-        .execute(ExecutionMode::Cli.as_str(), 1024)
+        .execute(ExecutionMode::Cli.as_str(), 1024, None)
         .expect_err("cli mode must be a stub error");
     match err {
         ExecutionError::ToolNotInstalled(tool) => assert_eq!(tool, "httpYac"),
@@ -78,9 +84,103 @@ fn cli_mode_falls_back_to_tool_not_installed() {
 #[test]
 fn failed_execution_records_status_failed() {
     let mut exec = RequestExecution::new(get("https://httpbin.org/get"));
-    let _ = exec.execute(ExecutionMode::Cli.as_str(), 1024);
+    let _ = exec.execute(ExecutionMode::Cli.as_str(), 1024, None);
     assert_eq!(exec.status, ExecutionStatus::Failed);
     assert!(exec.error.is_some());
     assert!(exec.is_failed());
 }
 
+/// CLI mode must surface a tool-not-installed error through the executor
+/// with an explicit (empty) resolution scope.
+#[test]
+fn load_scopes_none_passes_through_unchanged() {
+    let scopes: ResolutionScopes<'static> = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: None,
+    };
+    let mut exec = RequestExecution::new(get("https://httpbin.org/get"));
+    let err = exec
+        .execute(ExecutionMode::Cli.as_str(), 1024, Some(&scopes))
+        .expect_err("cli mode must be a stub error");
+    assert!(matches!(err, ExecutionError::ToolNotInstalled(_)));
+}
+
+/// A request whose URL holds `{{placeholder}}` must be resolved before dispatch.
+#[test]
+fn resolves_url_header_and_body() {
+    let mut env = EnvironmentManager::load(
+        Some(r#"{"dev":{"host":"localhost","port":"3000","token":"s3cret"}}"#),
+        Default::default(),
+    )
+    .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("authorization".to_string(), "Bearer {{token}}".to_string());
+    let request = HttpRequest::builder()
+        .method(HttpMethod::POST)
+        .url("http://{{host}}:{{port}}/health".to_string())
+        .headers(headers)
+        .body(Some(r#"{"key":"{{token}}"}"#.to_string()))
+        .build();
+
+    let (resolved, report) = resolve_request(&request, &scopes);
+    assert_eq!(resolved.url, "http://localhost:3000/health");
+    assert_eq!(
+        resolved.headers.get("authorization").map(String::as_str),
+        Some("Bearer s3cret")
+    );
+    assert_eq!(resolved.body.as_deref(), Some(r#"{"key":"s3cret"}"#));
+    assert!(!report.is_failed());
+    assert!(report.entries.iter().all(|e| e.resolved));
+}
+
+/// An undefined variable in the URL must block execution entirely: the
+/// request is never dispatched (native path never reached).
+#[test]
+fn undefined_variable_blocks_execution() {
+    let scopes: ResolutionScopes<'static> = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: None,
+    };
+    let mut exec = RequestExecution::new(get("https://example.com/{{missing}}"));
+
+    let err = exec
+        .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
+        .expect_err("undefined variable must block execution");
+    match err {
+        ExecutionError::UndefinedVariable(name) => assert_eq!(name, "missing"),
+        other => panic!("expected UndefinedVariable(missing), got {:?}", other),
+    }
+    assert_eq!(exec.status, ExecutionStatus::Failed);
+    assert!(exec.is_failed());
+}
+
+/// A circular reference must block with a cycle error rather than hang.
+#[test]
+fn circular_reference_blocks_execution() {
+    let mut env = EnvironmentManager::load(
+        Some(r#"{"dev":{"a":"{{b}}","b":"{{a}}"}}"#),
+        Default::default(),
+    )
+    .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let mut exec = RequestExecution::new(get("https://example.com/{{a}}"));
+
+    let err = exec
+        .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
+        .expect_err("circular reference must block execution");
+    assert!(matches!(err, ExecutionError::VariableCycle(_)));
+}

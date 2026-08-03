@@ -165,3 +165,40 @@ fn test_resolution_report_defaults() {
     assert!(report.entries.is_empty());
     assert!(!report.failed);
 }
+
+/// T019: the rendered report mixes redacted resolved values and failure
+/// reasons, never leaking raw environment values.
+#[test]
+fn test_report_render_redacts_environment_values() {
+    let mut env = EnvironmentManager::load(
+        Some(r#"{"dev":{"base_url":"http://internal:9000","token":"s3cret"}}"#),
+        Default::default(),
+    )
+    .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let result = resolve("{{base_url}}/x {{missing}}", &scopes);
+    assert!(result.failed());
+    let rendered = result.report.render();
+    assert!(rendered.contains("***"));
+    assert!(rendered.contains("base_url"));
+    assert!(rendered.contains("missing"));
+    assert!(!rendered.contains("http://internal:9000"));
+    assert!(!rendered.contains("s3cret"));
+}
+
+/// T020: failed entries surface as `VariableIssue`s for future diagnostics.
+#[test]
+fn test_report_issues_lists_failed_entries() {
+    let scopes = no_scopes();
+    let result = resolve("{{missing}}", &scopes);
+    let issues = result.report.issues();
+    assert_eq!(issues.len(), 1);
+    assert!(issues[0].message.contains("missing"));
+    assert_eq!(issues[0].line, None);
+    assert_eq!(issues[0].col, None);
+}

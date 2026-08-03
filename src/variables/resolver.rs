@@ -85,6 +85,24 @@ impl ResolutionReport {
         self.entries.iter().find(|e| !e.resolved)
     }
 
+    /// Failed entries as diagnostics-ready issues (T020).
+    ///
+    /// Kept diagnostic-ready for a future host API; not published today
+    /// (documented deviation in plan.md Complexity Tracking #1).
+    pub fn issues(&self) -> Vec<VariableIssue> {
+        self.entries
+            .iter()
+            .filter(|e| !e.resolved)
+            .map(|e| VariableIssue {
+                line: e.line,
+                col: e.col,
+                message: e.reason.clone().unwrap_or_else(|| {
+                    format!("Variable \"{{{{{}::}}}}\" failed to resolve", e.name)
+                }),
+            })
+            .collect()
+    }
+
     /// Render a human-readable, redacted report for the panel (FR-010).
     pub fn render(&self) -> String {
         if self.entries.is_empty() {

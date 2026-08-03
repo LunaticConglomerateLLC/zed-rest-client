@@ -14,8 +14,7 @@ extern crate zed_rest_client;
 #[cfg(feature = "integration_live")]
 use zed_rest_client::http::executor::execute_native_limited;
 use zed_rest_client::{
-    ExecutionError, ExecutionStatus, HttpMethod, HttpRequest, NativeHttpRequest,
-    RequestExecution,
+    ExecutionError, ExecutionStatus, HttpMethod, HttpRequest, NativeHttpRequest, RequestExecution,
 };
 
 /// Build a minimal GET `HttpRequest` for httpbin.
@@ -33,8 +32,13 @@ fn get_httpbin() -> HttpRequest {
 #[ignore = "requires live outbound HTTPS to httpbin.org"]
 fn send_request_end_to_end_via_native_engine() {
     let mut exec = RequestExecution::new(get_httpbin());
-    exec.execute("native", 10_485_760).expect("native GET succeeds");
-    assert_eq!(exec.status, ExecutionStatus::Completed, "status is Completed");
+    exec.execute("native", 10_485_760, None)
+        .expect("native GET succeeds");
+    assert_eq!(
+        exec.status,
+        ExecutionStatus::Completed,
+        "status is Completed"
+    );
     assert!(exec.is_successful());
     let response = exec.response.as_ref().expect("a response is produced");
     assert_eq!(response.status_code, 200, "best-effort 200 status");
@@ -94,7 +98,7 @@ fn unsupported_method_fails_before_io() {
     request.method = HttpMethod::Custom("PROPPATCH".to_string());
     let mut exec = RequestExecution::new(request);
     let err = exec
-        .execute("native", 1024)
+        .execute("native", 1024, None)
         .expect_err("unsupported method must fail");
     assert!(matches!(err, ExecutionError::UnsupportedMethod(_)));
     assert_eq!(exec.status, ExecutionStatus::Failed);
