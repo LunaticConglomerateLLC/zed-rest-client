@@ -5,7 +5,10 @@
 //! a CLI fallback exists behind a config flag.
 
 use crate::http::executor::execute_native_limited;
-use crate::variables::resolver::{resolve, ResolutionReport, ResolutionScopes, VariableKind};
+use crate::variables::auth::build_authorization_header;
+use crate::variables::resolver::{
+    resolve, ResolutionEntry, ResolutionReport, ResolutionScopes, VariableKind,
+};
 use crate::{ExecutionError, ExecutionStatus, HttpRequest, HttpResponse, NativeHttpRequest};
 use std::collections::HashMap;
 
@@ -28,7 +31,62 @@ pub fn resolve_request(
     entries.extend(url_result.report.entries);
     failed |= url_result.report.failed;
 
+    // Auth directive wins over any user-written `Authorization` header
+    // (data-model §8 / contracts/auth.md); credentials still go through the
+    // variable resolver first so an undefined credential blocks execution
+    // with a clear entry in the report. The resolver closure passed to
+    // `build_authorization_header` must stay `Fn`, so credentials are resolved
+    // here (mutating the report freely) and the header is then built from the
+    // already-resolved directive.
+    let mut auth_header: Option<(String, String)> = None;
+    if let Some(directive) = request.auth_directive() {
+        let mut resolve_value = |raw: &str| {
+            let result = resolve(raw, scopes);
+            entries.extend(result.report.entries);
+            failed |= result.report.failed;
+            if result.report.failed {
+                None
+            } else {
+                Some(result.text)
+            }
+        };
+        let resolved_directive: Option<crate::variables::auth::AuthDirective> = match directive {
+            crate::variables::auth::AuthDirective::Basic { username, password } => {
+                match (resolve_value(username), resolve_value(password)) {
+                    (Some(username), Some(password)) => {
+                        Some(crate::variables::auth::AuthDirective::Basic { username, password })
+                    }
+                    _ => None,
+                }
+            }
+            crate::variables::auth::AuthDirective::Bearer { token } => resolve_value(token)
+                .map(|token| crate::variables::auth::AuthDirective::Bearer { token }),
+            crate::variables::auth::AuthDirective::None => {
+                Some(crate::variables::auth::AuthDirective::None)
+            }
+        };
+        if let Some(resolved) = resolved_directive {
+            match build_authorization_header(&resolved, |v| Some(v.to_string())) {
+                Ok(Some((name, value))) => {
+                    auth_header = Some((name, value));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    entries.push(ResolutionEntry::new_failed(
+                        "auth".to_string(),
+                        VariableKind::Environment,
+                        Some(e.to_string()),
+                    ));
+                    failed = true;
+                }
+            }
+        }
+    }
+
     let mut headers: HashMap<String, String> = HashMap::new();
+    if let Some((name, value)) = auth_header {
+        let _ = headers.insert(name, value);
+    }
     for (key, value) in &request.headers {
         let result = resolve(value, scopes);
         headers.insert(key.clone(), result.text);

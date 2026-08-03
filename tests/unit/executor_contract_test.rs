@@ -6,6 +6,7 @@
 
 extern crate zed_rest_client;
 
+use zed_rest_client::variables::auth::AuthDirective;
 use zed_rest_client::variables::environment::EnvironmentManager;
 use zed_rest_client::variables::resolver::ResolutionScopes;
 use zed_rest_client::{
@@ -183,4 +184,98 @@ fn circular_reference_blocks_execution() {
         .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
         .expect_err("circular reference must block execution");
     assert!(matches!(err, ExecutionError::VariableCycle(_)));
+}
+
+/// T038 RED: an `@auth basic` directive must place the RFC-4648 `Basic`
+/// header on the dispatched native request, resolving credentials first
+/// (FR-008).
+#[test]
+fn auth_basic_directive_sets_authorization_header() {
+    let mut env = EnvironmentManager::load(
+        Some(r#"{"dev":{"username":"admin","password":"s3cret"}}"#),
+        Default::default(),
+    )
+    .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let request = HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url("https://httpbin.org/basic-auth/admin/s3cret".to_string())
+        .auth(Some(AuthDirective::Basic {
+            username: "{{username}}".to_string(),
+            password: "{{password}}".to_string(),
+        }))
+        .build();
+
+    let result = resolve_request(&request, &scopes);
+    assert!(!result.1.is_failed());
+    let native = NativeHttpRequest::try_from(&result.0).expect("resolved request converts");
+    let auth = native
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .expect("authorization header present");
+    assert_eq!(auth.1, "Basic YWRtaW46czNjcmV0");
+}
+
+/// T038 RED: an `@auth bearer` directive resolves the token against the
+/// environment and emits `Bearer <token>` (quickstart scenario 10).
+#[test]
+fn auth_bearer_directive_sets_authorization_header() {
+    let mut env =
+        EnvironmentManager::load(Some(r#"{"dev":{"token":"s3cret"}}"#), Default::default())
+            .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let request = HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url("https://httpbin.org/bearer".to_string())
+        .auth(Some(AuthDirective::Bearer {
+            token: "{{token}}".to_string(),
+        }))
+        .build();
+
+    let result = resolve_request(&request, &scopes);
+    assert!(!result.1.is_failed());
+    let native = NativeHttpRequest::try_from(&result.0).expect("resolved request converts");
+    let auth = native
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .expect("authorization header present");
+    assert_eq!(auth.1, "Bearer s3cret");
+}
+
+/// T038 RED: an undefined credential in a bearer directive must block
+/// execution with `UndefinedVariable` (US5 AS4).
+#[test]
+fn auth_undefined_credential_blocks_execution() {
+    let scopes: ResolutionScopes<'static> = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: None,
+    };
+    let request = HttpRequest::builder()
+        .method(HttpMethod::GET)
+        .url("https://httpbin.org/bearer".to_string())
+        .auth(Some(AuthDirective::Bearer {
+            token: "{{token}}".to_string(),
+        }))
+        .build();
+
+    let result = resolve_request(&request, &scopes);
+    assert!(result.1.is_failed());
+    let mut exec = RequestExecution::new(request);
+    let err = exec
+        .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
+        .expect_err("undefined credential must block execution");
+    assert!(matches!(err, ExecutionError::UndefinedVariable(_)));
 }

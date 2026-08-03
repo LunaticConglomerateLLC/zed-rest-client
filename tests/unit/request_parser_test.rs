@@ -6,6 +6,7 @@
 // Integration test for the library - we need to add this to make types available
 extern crate zed_rest_client;
 
+use zed_rest_client::variables::auth::AuthDirective;
 use zed_rest_client::{CursorPosition, FileContext, HttpMethod, HttpRequest};
 
 /// Test HttpMethod enum variants construction and validation
@@ -757,4 +758,90 @@ GET https://api.example.com/profile HTTP/1.1"#;
     assert_eq!(requests[0].capture_defs().len(), 1);
     assert_eq!(requests[0].capture_defs()[0].name, "token");
     assert!(requests[1].capture_defs().is_empty());
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Phase 7 (US5, T034): `@auth` directive parsing
+// ──────────────────────────────────────────────────────────────────────
+
+/// T034 RED: `@auth basic <user> <pass>` (with variables) parses into a Basic
+/// directive whose credentials keep their `{{...}}` refs for dispatch-time
+/// resolution.
+#[test]
+fn test_parse_auth_basic_directive() {
+    let lines = vec![
+        "@auth basic {{username}} {{password}}",
+        "GET https://api.example.com/secure HTTP/1.1",
+    ];
+    let result = FileContext::parse_request_block(&lines, 0);
+    assert!(result.is_ok());
+    let request = result.unwrap();
+    let auth = request.auth_directive().expect("basic directive expected");
+    match auth {
+        AuthDirective::Basic { username, password } => {
+            assert_eq!(username, "{{username}}");
+            assert_eq!(password, "{{password}}");
+        }
+        _ => panic!("expected AuthDirective::Basic"),
+    }
+}
+
+/// T034 RED: `@auth bearer <token>` produces a Bearer directive.
+#[test]
+fn test_parse_auth_bearer_directive() {
+    let lines = vec![
+        "@auth bearer {{token}}",
+        "GET https://api.example.com/me HTTP/1.1",
+    ];
+    let request = FileContext::parse_request_block(&lines, 0).expect("parse ok");
+    match request.auth_directive().expect("bearer directive expected") {
+        AuthDirective::Bearer { token } => {
+            assert_eq!(token, "{{token}}");
+        }
+        _ => panic!("expected AuthDirective::Bearer"),
+    }
+}
+
+/// T034 RED: `@auth none` maps to the explicit `None` scheme (distinct from a
+/// block that declares no `@auth` at all).
+#[test]
+fn test_parse_auth_none_directive() {
+    let lines = vec!["@auth none", "GET https://api.example.com/open HTTP/1.1"];
+    let request = FileContext::parse_request_block(&lines, 0).expect("parse ok");
+    assert!(matches!(
+        request.auth_directive(),
+        Some(AuthDirective::None)
+    ));
+}
+
+/// T034 RED: a request without any `@auth` line has no directive.
+#[test]
+fn test_missing_auth_line_yields_no_directive() {
+    let lines = vec!["GET https://api.example.com/plain HTTP/1.1"];
+    let request = FileContext::parse_request_block(&lines, 0).expect("parse ok");
+    assert!(request.auth_directive().is_none());
+}
+
+/// T034 RED: a bare `@auth` with no scheme yields an `InvalidSyntax` parse
+/// error instead of silently swallowing the request line.
+#[test]
+fn test_malformed_auth_line_surfaces_parse_error() {
+    let lines = vec!["@auth", "GET https://api.example.com/x HTTP/1.1"];
+    let result = FileContext::parse_request_block(&lines, 0);
+    let err = result.unwrap_err();
+    assert!(matches!(
+        err,
+        zed_rest_client::RequestParseError::InvalidSyntax(_)
+    ));
+}
+
+/// T034 RED: an unknown `@auth` scheme (e.g. `apikey`) does not parse as a
+/// directive; the block fails rather than silently dropping the line.
+#[test]
+fn test_unknown_auth_scheme_surfaces_parse_error() {
+    let lines = vec![
+        "@auth apikey abc123",
+        "GET https://api.example.com/x HTTP/1.1",
+    ];
+    assert!(FileContext::parse_request_block(&lines, 0).is_err());
 }

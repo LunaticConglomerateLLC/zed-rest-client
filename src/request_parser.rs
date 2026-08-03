@@ -93,6 +93,11 @@ pub struct HttpRequest {
     /// in its block, in source order. Paths are the dotted/`[n]` segments
     /// after `response.body.`.
     captures: Vec<crate::variables::response_store::CaptureDef>,
+    /// Optional auth directive from an `@auth` line (US5 / FR-008).
+    ///
+    /// `@auth none` maps to `Some(AuthDirective::None)` so an explicit "none"
+    /// is distinguished from "no directive declared at all".
+    auth: Option<crate::variables::auth::AuthDirective>,
 }
 
 /// Builder for constructing HttpRequest instances
@@ -107,6 +112,7 @@ pub struct HttpRequestBuilder {
     variables: HashMap<String, String>,
     file_number: Option<usize>,
     captures: Vec<crate::variables::response_store::CaptureDef>,
+    auth: Option<crate::variables::auth::AuthDirective>,
 }
 
 impl HttpRequestBuilder {
@@ -124,6 +130,7 @@ impl HttpRequestBuilder {
             variables: HashMap::new(),
             file_number: None,
             captures: Vec::new(),
+            auth: None,
         }
     }
 
@@ -188,12 +195,19 @@ impl HttpRequestBuilder {
             variables: self.variables,
             file_number: self.file_number.unwrap_or(0),
             captures: self.captures,
+            auth: self.auth,
         }
     }
 
     /// Register capture declarations for the request (T030).
     pub fn captures(mut self, captures: Vec<crate::variables::response_store::CaptureDef>) -> Self {
         self.captures = captures;
+        self
+    }
+
+    /// Set the auth directive parsed from an `@auth` line (US5).
+    pub fn auth(mut self, auth: Option<crate::variables::auth::AuthDirective>) -> Self {
+        self.auth = auth;
         self
     }
 }
@@ -222,6 +236,11 @@ impl HttpRequest {
     /// Ordered `@name = response.body.path` capture declarations (US4).
     pub fn capture_defs(&self) -> &[crate::variables::response_store::CaptureDef] {
         &self.captures
+    }
+
+    /// Optional auth directive parsed from an `@auth` line (US5).
+    pub fn auth_directive(&self) -> Option<&crate::variables::auth::AuthDirective> {
+        self.auth.as_ref()
     }
 }
 
@@ -385,6 +404,51 @@ impl FileContext {
         })
     }
 
+    /// Parse an `@auth` line into an [`AuthDirective`] (US5 / FR-008).
+    ///
+    /// Grammar: `@auth basic <username> <password>`, `@auth bearer <token>`,
+    /// `@auth none`. Anything else yields `None` (the line passes through and
+    /// is later dropped as a non-header directive). Values retain any
+    /// `{{variable}}` references for resolution at dispatch time.
+    fn parse_auth_line(trimmed: &str) -> Option<crate::variables::auth::AuthDirective> {
+        let body = trimmed[1..].trim_start();
+        let mut parts = body.split_whitespace();
+        let kind = parts.next()?;
+        if !kind.eq_ignore_ascii_case("auth") {
+            return None;
+        }
+        let scheme = parts.next()?.to_ascii_lowercase();
+        match scheme.as_str() {
+            "none" => {
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::variables::auth::AuthDirective::None)
+            }
+            "basic" => {
+                let username = parts.next()?;
+                let password = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::variables::auth::AuthDirective::Basic {
+                    username: username.to_string(),
+                    password: password.to_string(),
+                })
+            }
+            "bearer" => {
+                let token = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::variables::auth::AuthDirective::Bearer {
+                    token: token.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Parse a request from a single line
     pub fn parse_request_from_line(
         line: &str,
@@ -430,19 +494,25 @@ impl FileContext {
             ));
         }
 
-        // First pass: strip `@name = response.body.path` declaration lines so
-        // they never leak into headers or body content (they may precede the
-        // request line, sit among headers, or trail the body — quickstart
-        // scenario 7). Order is preserved. Non-matching `@...` lines (e.g.
-        // future `@auth`) pass through untouched. Track each surviving line's
-        // original index so reported line numbers stay correct.
+        // First pass: strip declaration lines so they never leak into headers
+        // or body content. `@name = response.body.path` becomes a capture;
+        // `@auth basic …` / `@auth bearer …` / `@auth none` becomes the request's
+        // auth directive. Lines may precede the request line, sit among headers,
+        // or trail the body (quickstart scenarios 7, 10). Non-matching `@...`
+        // lines pass through untouched. Track each surviving line's original
+        // index so reported line numbers stay correct.
         let mut captures: Vec<crate::variables::response_store::CaptureDef> = Vec::new();
+        let mut auth: Option<crate::variables::auth::AuthDirective> = None;
         let mut content: Vec<(usize, &str)> = Vec::new();
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with('@') {
                 if let Some(def) = Self::parse_declaration_line(trimmed) {
                     captures.push(def);
+                    continue;
+                }
+                if let Some(directive) = Self::parse_auth_line(trimmed) {
+                    auth = Some(directive);
                     continue;
                 }
             }
@@ -490,7 +560,8 @@ impl FileContext {
             }
         }
 
-        // Update request with parsed headers, captures and body
+        // Update request with parsed headers, captures, auth and body
+        request.auth = auth;
         request.captures = captures;
         request.headers = headers;
         request.body = if body_lines.is_empty() {

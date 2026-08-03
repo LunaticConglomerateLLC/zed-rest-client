@@ -69,6 +69,21 @@ pub struct ResolutionReport {
     pub failed: bool,
 }
 
+impl ResolutionEntry {
+    /// Build a synthetic failure entry (used for auth-directive errors).
+    pub fn new_failed(name: String, kind: VariableKind, reason: Option<String>) -> Self {
+        Self {
+            name,
+            kind,
+            resolved: false,
+            display_value: String::new(),
+            reason,
+            line: None,
+            col: None,
+        }
+    }
+}
+
 impl ResolutionReport {
     /// Create an empty report.
     pub fn new() -> Self {
