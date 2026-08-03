@@ -110,6 +110,13 @@ pub fn request_fixture() -> HttpRequest {
         .build()
 }
 
+/// Stable file key for the active buffer's response-variable store.
+///
+/// The 0.1.0 slash-command surface hands us buffer *content* but no path, so
+/// per-file capture isolation falls back to a single active-buffer key
+/// (documented deviation; one buffer is active at a time).
+const ACTIVE_BUFFER_VAR_KEY: &str = "__active_buffer__";
+
 /// Extension state and entry point
 struct ZedRestClientExtension {
     /// Persistent last-execution state backing the dedicated response panel.
@@ -121,6 +128,9 @@ struct ZedRestClientExtension {
     /// The 0.1.0 host API has no durability surface, so the active environment
     /// is kept in memory for the lifetime of the extension (research.md #2).
     environment: std::sync::Mutex<variables::environment::EnvironmentManager>,
+    /// Per-file response-variable captures served as the highest-precedence
+    /// resolution scope (US4 / FR-007); cleared on file close or Clear.
+    response_store: std::sync::Mutex<variables::response_store::ResponseVariableStore>,
 }
 
 impl ZedRestClientExtension {
@@ -128,6 +138,9 @@ impl ZedRestClientExtension {
         Self {
             panel_session: std::sync::Mutex::new(ResponsePanelSession::new()),
             environment: std::sync::Mutex::new(variables::environment::EnvironmentManager::new()),
+            response_store: std::sync::Mutex::new(
+                variables::response_store::ResponseVariableStore::new(),
+            ),
         }
     }
 }
@@ -261,21 +274,42 @@ impl zed::Extension for ZedRestClientExtension {
 
                 let config = self.engine_config(worktree);
                 let body_limit = config.max_body_bytes;
+                // Load the environment files once per launch so env variables
+                // resolve even if the user never runs check-tools first.
+                let _ = self.environment_runtime(worktree);
                 let environment = self.environment.lock().unwrap();
-                let scopes = ResolutionScopes {
-                    response_store: None,
-                    file_key: None,
-                    environment: Some(environment.deref()),
-                };
+                let mut store = self.response_store.lock().unwrap();
+                for request in &requests {
+                    // US4: (re)register this file's `@name = response.body.*`
+                    // declarations (superseding any previous parse).
+                    store.register_captures(ACTIVE_BUFFER_VAR_KEY, request.capture_defs().to_vec());
+                }
                 let mut out = String::new();
                 let mut last_status = ExecutionStatus::Pending;
 
                 for request in &requests {
                     let mut exec = RequestExecution::new(request.clone());
                     self.panel_session.lock().unwrap().begin(request.clone());
-                    match exec.execute(config.execution_mode.as_str(), body_limit, Some(&scopes)) {
+                    let scopes = ResolutionScopes {
+                        response_store: Some(store.deref()),
+                        file_key: Some(ACTIVE_BUFFER_VAR_KEY),
+                        environment: Some(environment.deref()),
+                    };
+                    let result =
+                        exec.execute(config.execution_mode.as_str(), body_limit, Some(&scopes));
+                    match result {
                         Ok(()) => {
+                            // US4: extract declared captures from the successful
+                            // response so later requests in the file can use them.
                             let response = exec.response.as_ref().unwrap().clone();
+                            if let Err(e) =
+                                store.capture_from_response(ACTIVE_BUFFER_VAR_KEY, &response.body)
+                            {
+                                self.panel_session.lock().unwrap().fail(e.clone());
+                                out.push_str(&format!("Error: {}\n", e));
+                                last_status = ExecutionStatus::Failed;
+                                continue;
+                            }
                             self.panel_session
                                 .lock()
                                 .unwrap()
@@ -337,10 +371,14 @@ impl zed::Extension for ZedRestClientExtension {
                 self.panel_session.lock().unwrap().begin(last.clone());
                 let config = self.engine_config(worktree);
                 let body_limit = config.max_body_bytes;
+                // US4: re-run uses the same per-file response-variable store so
+                // captured values remain resolvable without re-parsing.
                 let environment = self.environment.lock().unwrap();
+                let mut store = self.response_store.lock().unwrap();
+                store.register_captures(ACTIVE_BUFFER_VAR_KEY, last.capture_defs().to_vec());
                 let scopes = ResolutionScopes {
-                    response_store: None,
-                    file_key: None,
+                    response_store: Some(store.deref()),
+                    file_key: Some(ACTIVE_BUFFER_VAR_KEY),
                     environment: Some(environment.deref()),
                 };
                 match exec.execute(config.execution_mode.as_str(), body_limit, Some(&scopes)) {
@@ -370,6 +408,17 @@ impl zed::Extension for ZedRestClientExtension {
                         })
                     }
                 }
+            }
+            "clear-variables" => {
+                // US4 (T033): drop every captured response variable and capture
+                // definition (Clear Variables / AS3).
+                let mut store = self.response_store.lock().unwrap();
+                store.clear_all();
+                drop(store);
+                Ok(zed::SlashCommandOutput {
+                    text: "Cleared response variables.".to_string(),
+                    sections: vec![],
+                })
             }
             "save-response" => {
                 let session = self.panel_session.lock().unwrap();

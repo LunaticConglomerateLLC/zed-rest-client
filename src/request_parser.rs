@@ -87,6 +87,12 @@ pub struct HttpRequest {
     pub variables: HashMap<String, String>,
     /// Stable index assigned after parsing (0-based, assigned by parse_file())
     pub file_number: usize,
+    /// Ordered `@name = response.body.path` capture declarations (T030).
+    ///
+    /// Populated from declaration lines that precede (or trail) the request
+    /// in its block, in source order. Paths are the dotted/`[n]` segments
+    /// after `response.body.`.
+    captures: Vec<crate::variables::response_store::CaptureDef>,
 }
 
 /// Builder for constructing HttpRequest instances
@@ -100,6 +106,7 @@ pub struct HttpRequestBuilder {
     name: Option<String>,
     variables: HashMap<String, String>,
     file_number: Option<usize>,
+    captures: Vec<crate::variables::response_store::CaptureDef>,
 }
 
 impl HttpRequestBuilder {
@@ -116,6 +123,7 @@ impl HttpRequestBuilder {
             name: None,
             variables: HashMap::new(),
             file_number: None,
+            captures: Vec::new(),
         }
     }
 
@@ -179,7 +187,14 @@ impl HttpRequestBuilder {
             name: self.name,
             variables: self.variables,
             file_number: self.file_number.unwrap_or(0),
+            captures: self.captures,
         }
+    }
+
+    /// Register capture declarations for the request (T030).
+    pub fn captures(mut self, captures: Vec<crate::variables::response_store::CaptureDef>) -> Self {
+        self.captures = captures;
+        self
     }
 }
 
@@ -202,6 +217,11 @@ impl HttpRequest {
             HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH => self.body.is_some(),
             _ => true,
         }
+    }
+
+    /// Ordered `@name = response.body.path` capture declarations (US4).
+    pub fn capture_defs(&self) -> &[crate::variables::response_store::CaptureDef] {
+        &self.captures
     }
 }
 
@@ -340,6 +360,31 @@ impl FileContext {
         nearest
     }
 
+    /// Parse an `@name = response.body.path` declaration line into a capture definition (US4).
+    ///
+    /// Returns `None` for lines that do not follow the declaration grammar:
+    /// `${trimmed}` already stripped of leading `@`. Only `response.body.*`
+    /// sources are accepted in this release; other sources are ignored.
+    fn parse_declaration_line(
+        trimmed: &str,
+    ) -> Option<crate::variables::response_store::CaptureDef> {
+        let body = &trimmed[1..];
+        let (name, rhs) = body.split_once('=')?;
+        let name = name.trim();
+        let rhs = rhs.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let source = rhs.strip_prefix("response.body.")?;
+        if source.is_empty() {
+            return None;
+        }
+        Some(crate::variables::response_store::CaptureDef {
+            name: name.to_string(),
+            path: source.to_string(),
+        })
+    }
+
     /// Parse a request from a single line
     pub fn parse_request_from_line(
         line: &str,
@@ -385,8 +430,34 @@ impl FileContext {
             ));
         }
 
-        // Parse the request line
-        let mut request = Self::parse_request_from_line(lines[0], start_line)?;
+        // First pass: strip `@name = response.body.path` declaration lines so
+        // they never leak into headers or body content (they may precede the
+        // request line, sit among headers, or trail the body — quickstart
+        // scenario 7). Order is preserved. Non-matching `@...` lines (e.g.
+        // future `@auth`) pass through untouched. Track each surviving line's
+        // original index so reported line numbers stay correct.
+        let mut captures: Vec<crate::variables::response_store::CaptureDef> = Vec::new();
+        let mut content: Vec<(usize, &str)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('@') {
+                if let Some(def) = Self::parse_declaration_line(trimmed) {
+                    captures.push(def);
+                    continue;
+                }
+            }
+            content.push((idx, line));
+        }
+
+        if content.is_empty() {
+            return Err(RequestParseError::InvalidSyntax(
+                "Empty request block".to_string(),
+            ));
+        }
+
+        // Parse the request line at its original position in the block
+        let request_line = start_line + content[0].0;
+        let mut request = Self::parse_request_from_line(content[0].1, request_line)?;
 
         let mut headers: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
@@ -394,9 +465,9 @@ impl FileContext {
         let mut in_body = false;
         let mut body_start = start_line;
 
-        // Parse headers and body
-        for (i, line) in lines.iter().enumerate().skip(1) {
-            let line_number = start_line + i;
+        // Parse headers and body, tracking original line numbers
+        for (_i, (orig_idx, line)) in content.iter().enumerate().skip(1) {
+            let line_number = start_line + orig_idx;
             let trimmed = line.trim();
 
             // Check for blank line separating headers from body
@@ -419,7 +490,8 @@ impl FileContext {
             }
         }
 
-        // Update request with parsed headers and body
+        // Update request with parsed headers, captures and body
+        request.captures = captures;
         request.headers = headers;
         request.body = if body_lines.is_empty() {
             None
@@ -427,7 +499,9 @@ impl FileContext {
             Some(body_lines.join("\n"))
         };
 
-        // Update line range to include the entire request block
+        // Update line range to include the entire request block. Computed from
+        // the original (un-stripped) `lines` so stripping `@` declarations does
+        // not shrink the reported range.
         let end_line = if body_lines.is_empty() {
             start_line + lines.len() - 1
         } else {
