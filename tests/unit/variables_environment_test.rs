@@ -8,6 +8,7 @@ extern crate zed_rest_client;
 use zed_rest_client::variables::environment::{
     load_environment_from_disk, parse_dotenv, EnvironmentManager, FileSource,
 };
+use zed_rest_client::variables::resolver::{resolve, ResolutionScopes};
 use zed_rest_client::ExecutionError;
 
 #[test]
@@ -193,4 +194,38 @@ fn test_lookup_checks_active_environment_before_dotenv() {
     dotenv.insert("key".to_string(), "from-dotenv".to_string());
     let env = env.with_dotenv(dotenv);
     assert_eq!(env.lookup("key"), Some("from-env"));
+}
+
+/// T039: redaction at the reporting boundary (FR-009) — environment and `.env`
+/// values never leak their real text into resolutions or report output; only
+/// the `***` placeholder is visible.
+#[test]
+fn test_report_redacts_environment_and_dotenv_values() {
+    let mut env = EnvironmentManager::load(
+        Some(r#"{"dev":{"db_url":"postgres://internal/app"}}"#),
+        FileSource::EnvironmentsJson,
+    )
+    .unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let mut dotenv = std::collections::HashMap::new();
+    dotenv.insert(
+        "DATABASE_URL".to_string(),
+        "postgres://local/app".to_string(),
+    );
+    let env = env.with_dotenv(dotenv);
+
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let result = resolve("{{db_url}} {{DATABASE_URL}}", &scopes);
+    assert!(!result.failed());
+    // Resolution uses the real values...
+    assert_eq!(result.text, "postgres://internal/app postgres://local/app");
+    // ...but the rendered report never shows them.
+    let rendered = result.report.render();
+    assert!(rendered.contains("***"));
+    assert!(!rendered.contains("postgres://internal"));
+    assert!(!rendered.contains("postgres://local"));
 }

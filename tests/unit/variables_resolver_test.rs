@@ -7,7 +7,7 @@ extern crate zed_rest_client;
 
 use zed_rest_client::variables::environment::EnvironmentManager;
 use zed_rest_client::variables::resolver::{
-    resolve, ResolutionReport, ResolutionScopes, VariableKind, REDACTED,
+    resolve, ResolutionEntry, ResolutionReport, ResolutionScopes, VariableKind, REDACTED,
 };
 use zed_rest_client::variables::response_store::ResponseVariableStore;
 
@@ -201,4 +201,121 @@ fn test_report_issues_lists_failed_entries() {
     assert!(issues[0].message.contains("missing"));
     assert_eq!(issues[0].line, None);
     assert_eq!(issues[0].col, None);
+}
+
+/// T042: an empty report renders nothing (coverage of the early return).
+#[test]
+fn test_empty_report_renders_nothing() {
+    assert!(ResolutionReport::default().render().is_empty());
+}
+
+/// T042: deep nesting beyond `DEPTH_CAP` fails rather than recursing forever.
+#[test]
+fn test_depth_cap_records_failure() {
+    let mut pairs = String::new();
+    for i in 1..=12 {
+        pairs.push_str(&format!("\"k{}\": \"{{{{k{}}}}}\", ", i, i + 1));
+    }
+    pairs.push_str("\"k13\": \"end\"");
+    let json = format!("{{\"dev\":{{{}}}}}", pairs);
+    let mut env = EnvironmentManager::load(Some(&json), Default::default()).unwrap();
+    env.set_active(Some("dev".to_string())).unwrap();
+    let scopes = ResolutionScopes {
+        response_store: None,
+        file_key: None,
+        environment: Some(&env),
+    };
+    let result = resolve("{{k1}}", &scopes);
+    assert!(result.failed());
+    assert!(result
+        .report
+        .entries
+        .iter()
+        .any(|e| !e.resolved && e.name == "<nested>"));
+    assert!(result
+        .report
+        .first_failure()
+        .map(|e| e
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exceeded depth"))
+        .unwrap_or(false));
+}
+
+/// T042: process-environment variables resolve as the final precedence scope.
+#[test]
+fn test_process_env_resolves_and_is_redacted() {
+    let path = match std::env::var_os("PATH") {
+        Some(path) => path,
+        None => return,
+    };
+    let scopes = no_scopes();
+    let result = resolve("{{PATH}}", &scopes);
+    assert!(!result.failed());
+    assert_eq!(result.text, path.to_string_lossy());
+    let entry = &result.report.entries[0];
+    assert_eq!(entry.kind, VariableKind::ProcessEnv);
+    assert_eq!(entry.display_value, REDACTED);
+    assert!(result.report.render().contains("process"));
+}
+
+/// T042: `render()` shows every kind label (Response/Dynamic/Environment/Dotenv/Process).
+#[test]
+fn test_render_shows_all_kinds_labels() {
+    let kinds = [
+        VariableKind::Response,
+        VariableKind::Dynamic,
+        VariableKind::Environment,
+        VariableKind::Dotenv,
+        VariableKind::ProcessEnv,
+    ];
+    let entries = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| ResolutionEntry {
+            name: format!("var{}", i),
+            kind,
+            resolved: true,
+            display_value: "x".to_string(),
+            reason: None,
+            line: None,
+            col: None,
+        })
+        .collect();
+    let report = ResolutionReport {
+        entries,
+        failed: false,
+    };
+    let rendered = report.render();
+    assert!(rendered.contains("response"));
+    assert!(rendered.contains("dynamic"));
+    assert!(rendered.contains("environment"));
+    assert!(rendered.contains("dotenv"));
+    assert!(rendered.contains("process"));
+}
+
+/// T042: an issue without a stored reason uses the fallback message.
+#[test]
+fn test_issues_fallback_message_without_reason() {
+    let entry = ResolutionEntry::new_failed("x".to_string(), VariableKind::Environment, None);
+    let report = ResolutionReport {
+        entries: vec![entry],
+        failed: true,
+    };
+    let issues = report.issues();
+    assert_eq!(issues.len(), 1);
+    assert!(issues[0].message.contains("failed to resolve"));
+    assert_eq!(issues[0].line, None);
+    assert_eq!(issues[0].col, None);
+}
+
+/// T042: an unclosed `{{` is left untouched (no false failure).
+#[test]
+fn test_unclosed_placeholder_passes_through() {
+    let input = "prefix {{oops no closing";
+    let scopes = no_scopes();
+    let result = resolve(input, &scopes);
+    assert_eq!(result.text, input);
+    assert!(!result.failed());
 }

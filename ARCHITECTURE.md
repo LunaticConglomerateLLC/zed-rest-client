@@ -8,41 +8,55 @@ High-level design of the zed-rest-client Zed extension.
 User opens .http file in Zed
          │
          ▼
-┌──────────────────────────────────────┐
-│  Zed Extension Host (WASI/Wasmtime)  │
-│                                      │
-│  ┌────────────────────────────────┐  │
-│  │  ZedRestClientExtension        │  │
-│  │  ├─ language_server_command    │──│─ kulala-ls (LSP)
-│  │  ├─ run_slash_command          │  │
-│  │  │   send-request / re-run     │  │
-│  │  │   cancel-request / save      │  │
-│  │  │   panel / check-tools        │  │
-│  │  └─ panel_session (persistent)  │  │
-│  └────────────────────────────────┘  │
-│                                      │
-│  ┌────────────────────────────────┐  │
-│  │  request_parser               │  │
-│  │  ├─ HttpRequest               │  │
-│  │  ├─ FileContext               │  │
-│  │  ├─ parse_file()              │  │
-│  │  └─ cursor-aware lookup       │  │
-│  └────────────────────────────────┘  │
-│                                      │
-│  ┌────────────────────────────────┐  │
-│  │  http (native engine)          │  │
-│  │  ├─ client (NativeHttpRequest) │  │
-│  │  ├─ executor (fetch)           │──│→ host http_client::fetch()
-│  │  └─ error (classify)           │  │
-│  └────────────────────────────────┘  │
-│                                      │
-│  ┌────────────────────────────────┐  │
-│  │  panel (response viewer)       │  │
-│  │  ├─ renderer                   │  │
-│  │  ├─ assets (ANSI)              │  │
-│  │  └─ session                    │  │
-│  └────────────────────────────────┘  │
-└──────────────────────────────────────┘
+  ┌──────────────────────────────────────┐
+  │  Zed Extension Host (WASI/Wasmtime)  │
+  │                                      │
+  │  ┌────────────────────────────────┐  │
+  │  │  ZedRestClientExtension        │  │
+  │  │  ├─ language_server_command    │──│─ kulala-ls (LSP)
+  │  │  ├─ run_slash_command          │  │
+  │  │  │   send-request / re-run     │  │
+  │  │  │   cancel-request / save      │  │
+  │  │  │   set-environment /          │  │
+  │  │  │   clear-variables            │  │
+  │  │  │   panel / check-tools        │  │
+  │  │  ├─ panel_session (persistent)  │  │
+  │  │  ├─ environment (env manager)   │  │
+  │  │  └─ response_store (captures)   │  │
+  │  └────────────────────────────────┘  │
+  │                                      │
+  │  ┌────────────────────────────────┐  │
+  │  │  request_parser               │  │
+  │  │  ├─ HttpRequest (auth, caps)  │  │
+  │  │  ├─ FileContext               │  │
+  │  │  ├─ parse_file()              │  │
+  │  │  ├─ @name / @auth directives  │  │
+  │  │  └─ cursor-aware lookup       │  │
+  │  └────────────────────────────────┘  │
+  │                                      │
+  │  ┌────────────────────────────────┐  │
+  │  │  variables (engine)            │  │
+  │  │  ├─ resolver (scan/redact)     │  │
+  │  │  ├─ environment (envs/.env)    │  │
+  │  │  ├─ dynamic ($guid, ...)       │  │
+  │  │  ├─ response_store (captures)  │  │
+  │  │  └─ auth (@auth→Authorization) │  │
+  │  └────────────────────────────────┘  │
+  │                                      │
+  │  ┌────────────────────────────────┐  │
+  │  │  http (native engine)          │  │
+  │  │  ├─ client (NativeHttpRequest) │  │
+  │  │  ├─ executor (fetch)           │──│→ host http_client::fetch()
+  │  │  └─ error (classify)           │  │
+  │  └────────────────────────────────┘  │
+  │                                      │
+  │  ┌────────────────────────────────┐  │
+  │  │  panel (response viewer)       │  │
+  │  │  ├─ renderer                   │  │
+  │  │  ├─ assets (ANSI)              │  │
+  │  │  └─ session                    │  │
+  │  └────────────────────────────────┘  │
+  └──────────────────────────────────────┘
 ```
 
 ## Module Responsibilities
@@ -53,7 +67,7 @@ User opens .http file in Zed
 
 **Key types**:
 - `HttpMethod` — enum of supported HTTP methods (GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS)
-- `HttpRequest` — parsed request with method, URL, headers, body, line range, file_number, name, variables
+- `HttpRequest` — parsed request with method, URL, headers, body, line range, file_number, name, variables, ordered `captures`, and optional `auth` directive
 - `HttpRequestBuilder` — builder pattern for constructing `HttpRequest`
 - `FileContext` — parsed file with requests, separator indexes, cursor-based lookup methods
 - `CursorPosition` — line/column pair for editor cursor
@@ -64,18 +78,32 @@ User opens .http file in Zed
 - `FileContext::find_nearest_request(cursor)` — Manhattan distance fallback
 - `FileContext::find_request_by_number(n)` — O(1) lookup by stable index
 - `FileContext::find_separators(content)` — locate all `###` lines
-- `FileContext::parse_request_block(lines, start)` — parse multi-line request block
+- `FileContext::parse_request_block(lines, start)` — parse multi-line request block; strips `@name = response.body.*` captures and `@auth` directives
 - `FileContext::parse_request_from_line(line, num)` — parse single request line
+- `FileContext::parse_declaration_line(trimmed)` / `parse_auth_line(trimmed)` — directive scanners (private)
 
 ### `src/executor.rs` — Request Execution
 
 **Purpose**: Execute parsed HTTP requests via the native engine (or legacy CLI fallback).
 
 **Key types**:
-- `RequestExecution` — tracks request, response, error, status (Pending/InProgress/Completed/Failed/Cancelled), and timing
+- `RequestExecution` — tracks request, response, error, status (Pending/InProgress/Completed/Failed/Cancelled), timing, and the retained `resolution_report`
 - `ExecutionStatus` — linear state enum (Pending → InProgress → Completed | Failed | Cancelled)
 
-**Current state**: `execute()` is synchronous and calls `execute_native_limited()` (the `http` engine). Passing `execution_mode == "cli"` routes to the legacy `httpyac` path (`ToolNotInstalled` if absent).
+**Current state**: `execute()` is synchronous. It first resolves `{{ ... }}` placeholders across URL → auth → headers → body via `resolve_request()`; a failed variable **blocks** dispatch (never sends). It then converts to `NativeHttpRequest` and calls `execute_native_limited()` (the `http` engine). `execution_mode == "cli"` routes to the legacy `httpyac` path (`ToolNotInstalled` if absent). Successful responses trigger response-variable capture in the caller.
+
+### `src/variables/` — Variables & Auth Engine
+
+**Purpose**: Resolve `{{ name }}` placeholders from scoped sources and build `Authorization` headers from `@auth` directives (FR-005–FR-012).
+
+**Key modules**:
+- `resolver.rs` — `resolve()`, `ResolutionScopes` (response store + file key + environment), `ResolutionReport`/`ResolutionEntry` (with redaction: environment-like sources render as `***` in `render()`), `VariableIssue` (diagnostic-ready shim, **not published** — the 0.1.0 host has no diagnostics API), `DEPTH_CAP = 10`, cycle detection
+- `environment.rs` — `EnvironmentManager`: loads `environments.json`/`http-client.env.json` (+ `.env`) at workspace root via `load_environment_from_disk(roots, read)`; `set_active`/`active_name`; the `read` closure is a testable seam wired to `Worktree::read_text_file`
+- `dynamic.rs` — clean-room generators `$guid`, `$timestamp`, `$datetime [fmt]`, `$randomInt min max`, `$processEnv NAME`, `$dotenv NAME` (WASM forbids uuid/rand crates)
+- `response_store.rs` — per-file `CaptureDef`s and captured values (`extract_by_path` JSON tree-walk; dotted + `[n]`), `register_captures`/`capture_from_response`/`get`/`clear_file`/`clear_all`
+- `auth.rs` — `AuthDirective` (Basic/Bearer/None), `build_authorization_header` (RFC-4648 base64, clean-room), `base64_encode`
+
+**Interaction points**: `executor::resolve_request` orchestrates resolution + auth-header construction; `lib.rs` populates `ResolutionScopes` from the extension's `environment` and `response_store` mutexes and performs capture after each successful response; `request_parser` extracts `@name`/`@auth` lines.
 
 ### `src/http/` — Native HTTP Engine
 
@@ -107,7 +135,7 @@ User opens .http file in Zed
 
 **Key types**:
 - `RequestParseError` — InvalidMethod, InvalidUrl, InvalidHeader, MissingBody, InvalidSyntax, CursorNotOnRequest
-- `ExecutionError` — ToolNotInstalled, ToolExecutionFailed, NetworkError, TimeoutError, InvalidResponseFormat, AuthorizationError, UnsupportedMethod
+- `ExecutionError` — ToolNotInstalled, ToolExecutionFailed, NetworkError, TimeoutError, InvalidResponseFormat, AuthorizationError, UnsupportedMethod, UndefinedVariable, VariableCycle, InvalidEnvironmentFile, ExtractionFailure, InvalidDynamicArgs, InvalidAuthDirective
 
 ### `src/response_formatter.rs` — Output Formatting
 
@@ -124,9 +152,10 @@ User opens .http file in Zed
 **Purpose**: Register the extension with Zeds Extension API, wire slash commands and LSP.
 
 **Key features**:
-- `ZedRestClientExtension` implementing `zed_extension_api::Extension`, holding a `Mutex<ResponsePanelSession>`
+- `ZedRestClientExtension` implementing `zed_extension_api::Extension`, holding `Mutex<ResponsePanelSession>`, `Mutex<EnvironmentManager>`, and `Mutex<ResponseVariableStore>`
 - `language_server_command()` — discovers `kulala-ls` via `worktree.which()`
-- `run_slash_command()` — `send-request`, `re-run`, `cancel-request`, `save-response`, `panel`, `check-tools`
+- `run_slash_command()` — `send-request`, `re-run`, `cancel-request`, `save-response`, `set-environment`, `clear-variables`, `panel`, `check-tools`
+- `environment_runtime()` — loads env files once per launch through `Worktree::read_text_file` (cached in memory; active selection per-launch per research.md #2)
 - `register_extension!()` — macro entry point for WASM compilation
 
 ### `src/main.rs` — Thin Shim
@@ -233,20 +262,29 @@ Cursor Position in Editor (line, column)
     │
     ▼
 FileContext::from_content(path, content, language) → parse_file(content) → Vec<HttpRequest>
+    (each request carries ordered @name captures + optional @auth directive)
     │
     ▼
 run_slash_command("send-request")
     │
+    ├─ environment_runtime()                       (load env files once, cached)
+    ├─ response_store.register_captures(file_key, request.capture_defs())   (every request)
     ▼
 for each parsed request:
     RequestExecution::new(request)
         ├─ panel_session.begin(request)         → InProgress
-        ├─ execute("native", body_limit)
-        │     └─ NativeHttpRequest::try_from → into_zed_request()
-        │            └─ http_client::fetch(&zed_request)   (host-side I/O)
-        │                   └─ classify(raw) on Err → ExecutionError
+        ├─ execute("native", body_limit, scopes)
+        │     ├─ resolve_request()              → URL → auth → headers → body
+        │     │     ├─ resolve(..., scopes)     {{ name }} substitution (+ redaction)
+        │     │     ├─ build_authorization_header(@auth) → Authorization
+        │     │     └─ failed variable → BLOCK (never dispatched) + report
+        │     ├─ NativeHttpRequest::try_from → into_zed_request()
+        │     │     └─ http_client::fetch(&zed_request)   (host-side I/O)
+        │     │            └─ classify(raw) on Err → ExecutionError
         │     └─ execute_native_limited(...) → HttpResponse{body_kind, truncated}
-        └─ panel_session.complete(response) / fail(err)
+        └─ on success:
+              ├─ response_store.capture_from_response(file_key, body)  (extract @name values)
+              └─ panel_session.complete(response) / fail(err)
     │
     ▼
 panel::renderer::render(response, &PanelRenderOptions) → ANSI text
@@ -274,6 +312,14 @@ SlashCommandOutput → shown in the editor/terminal panel
 8. **No completion_provider API** — Zed extensions have no programmatic completion API. Completions are provided through an LSP server (`kulala-ls`).
 
 9. **Grammars compile to WASM** — Tree-sitter grammars are compiled to WebAssembly by Zed at load time. The extension declares the grammar repository and pin in `extension.toml`.
+
+10. **Variables resolved before dispatch** (FR-005) — `resolve_request()` runs over URL, auth, headers, and body before any conversion or I/O. Undefined/circular/dynamic-arg failures block the request and render a redacted report; this substitutes for the in-editor squiggles the 0.1.0 host API cannot publish (documented deviation, see `specs/004-variables-auth/plan.md`).
+
+11. **Redaction at the reporting boundary** (FR-009) — environment/.env/process values resolve to their real text internally, but `ResolutionReport::render()` shows `***` for environment-like kinds; only dynamic values display literally. The transient `Authorization` header is rebuilt per request and never logged.
+
+12. **Active-buffer capture key** (US4) — slash commands receive buffer content but no path in this API version, so response captures are keyed by a constant `ACTIVE_BUFFER_VAR_KEY` (research.md #8; one buffer active at a time).
+
+13. **Clean-room generators** (US3) — `$guid`/`$randomInt` implement format-level generators (UUIDv4 layout, bounded LCG over time+counter) because the WASM sandbox forbids the presence of the `uuid`/`rand`/`getrandom` crates (#3 in research.md); `$datetime` uses `chrono` strftime (default ISO-8601 `%Y-%m-%dT%H:%M:%SZ`); `$processEnv`/`$dotenv` read process/`.env` maps.
 
 ## Extension Manifest
 

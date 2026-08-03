@@ -211,3 +211,18 @@ fn test_capture_without_registration_is_noop() {
         .unwrap();
     assert_eq!(store.get("file-a", "t"), None);
 }
+
+/// T042: quoted `["key"]` segments extract like dotted fields.
+#[test]
+fn test_extract_quoted_key_segments() {
+    let body = r#"{"weird key":"v","items":{"name":"x"}}"#;
+    assert_eq!(extract_by_path(body, r#"["weird key"]"#).unwrap(), "v");
+    assert_eq!(extract_by_path(body, r#"items["name"]"#).unwrap(), "x");
+}
+
+/// T042: a JSON `null` value yields an extraction failure (never "null").
+#[test]
+fn test_extract_null_value_is_failure() {
+    let err = extract_by_path(r#"{"x":null}"#, "x").unwrap_err();
+    assert!(matches!(err, ExecutionError::ExtractionFailure(_)));
+}

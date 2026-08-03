@@ -54,12 +54,16 @@ pub fn extract_from_value(value: &serde_json::Value, path: &str) -> Option<Strin
                 if !field.is_empty() {
                     current = current.get(&field)?;
                 }
-                // Skip keys like `["x"]` enclosed in quotes.
+                // Skip keys like `["x"]` enclosed in quotes, consuming the
+                // closing quote and the bracket so they never become a field.
                 if i + 1 < chars.len() && (chars[i + 1] == '"' || chars[i + 1] == '\'') {
                     let idx = chars[i + 2..].iter().position(|&c| c == chars[i + 1])?;
                     let key: String = chars[i + 2..i + 2 + idx].iter().collect();
                     current = current.get(&key)?;
                     i = i + 2 + idx; // skip to closing quote
+                    if i + 1 < chars.len() && chars[i + 1] == ']' {
+                        i += 1; // consume the closing bracket
+                    }
                 } else {
                     let close = chars[i + 1..].iter().position(|&c| c == ']')?;
                     let raw: String = chars[i + 1..i + 1 + close].iter().collect();

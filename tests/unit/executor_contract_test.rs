@@ -273,6 +273,11 @@ fn auth_undefined_credential_blocks_execution() {
 
     let result = resolve_request(&request, &scopes);
     assert!(result.1.is_failed());
+    // The report must expose the credential as a synthetic failed entry.
+    let failed = result.1.first_failure().expect("a failed entry");
+    let issues = result.1.issues();
+    assert!(!issues.is_empty());
+    assert!(failed.reason.is_some());
     let mut exec = RequestExecution::new(request);
     let err = exec
         .execute(ExecutionMode::Native.as_str(), 1024, Some(&scopes))
