@@ -1,0 +1,54 @@
+installed:
+- linear
+settings:
+  auto_execute_hooks: true
+hooks: {}
+hooks:
+  after_specify:
+  - extension: linear
+    command: speckit.linear.push
+    enabled: true
+    optional: false
+    prompt: Reconciling spec.md to Linear...
+    description: Reconcile after /speckit-specify so the new spec Issue exists in Linear with the correct initial phase.
+    condition: null
+  after_clarify:
+  - extension: linear
+    command: speckit.linear.push
+    enabled: true
+    optional: false
+    prompt: Reconciling clarification rounds to Linear comments...
+    description: Reconcile after /speckit-clarify so ratified Q/A bullets appear as comments on the spec Issue.
+    condition: null
+  after_plan:
+  - extension: linear
+    command: speckit.linear.push
+    enabled: true
+    optional: false
+    prompt: Reconciling plan.md to Linear...
+    description: Reconcile after /speckit-plan so the spec Issue advances to Planning and plan summaries appear as comments.
+    condition: null
+  after_tasks:
+  - extension: linear
+    command: speckit.linear.push
+    enabled: true
+    optional: false
+    prompt: Reconciling tasks.md to Linear sub-issues...
+    description: Reconcile after /speckit-tasks so each Phase N becomes a Linear sub-issue with the right checklist and blocking relations.
+    condition: null
+  after_implement:
+  - extension: linear
+    command: speckit.linear.push
+    enabled: true
+    optional: false
+    prompt: Reconciling implementation progress to Linear...
+    description: Reconcile after /speckit-implement so checklist completion state and current-task memory refresh in Linear.
+    condition: null
+  after_analyze:
+  - extension: linear
+    command: speckit.linear.push
+    enabled: true
+    optional: false
+    prompt: Reconciling analyze findings to Linear comments...
+    description: Reconcile after /speckit-analyze so analyze findings appear as comments on the spec Issue.
+    condition: null
