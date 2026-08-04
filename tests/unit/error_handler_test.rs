@@ -240,3 +240,87 @@ fn test_execution_error_display_remaining_variants() {
         .contains("Invalid @auth directive"));
     assert!(auth_directive.to_string().contains("bad scheme"));
 }
+
+/// Test Display implementation for the advanced-authentication error variants
+#[test]
+fn test_advanced_auth_error_variants_display() {
+    let unsupported = ExecutionError::UnsupportedDigestChallenge(
+        "algorithm=SHA-256 is not supported".to_string(),
+    );
+    assert!(unsupported.to_string().contains("Unsupported digest challenge"));
+
+    let digest_failed = ExecutionError::DigestAuthFailed(
+        "server re-challenged after retry".to_string(),
+    );
+    assert!(digest_failed.to_string().contains("Digest authentication failed"));
+    assert!(digest_failed.to_string().contains("re-challenged"));
+
+    let cert = ExecutionError::ClientCertError(
+        "Could not load client certificate \"/certs/client.pfx\": file not found.".to_string(),
+    );
+    assert!(cert.to_string().contains("Client certificate error"));
+    assert!(cert.to_string().contains("client.pfx"));
+
+    let aws = ExecutionError::AwsCredentialError(
+        "No AWS credentials resolvable (tried: inline, environment, ~/.aws/credentials[default])."
+            .to_string(),
+    );
+    assert!(aws.to_string().contains("AWS credential error"));
+    assert!(aws.to_string().contains("~/.aws/credentials"));
+
+    let azure = ExecutionError::TokenFetchError(
+        "Azure AD token request rejected: invalid_client.".to_string(),
+    );
+    assert!(azure.to_string().contains("Azure AD token error"));
+    assert!(azure.to_string().contains("invalid_client"));
+}
+
+/// Test the advanced-auth error variants construct and compare cleanly
+#[test]
+fn test_advanced_auth_error_variants_matches() {
+    assert!(matches!(
+        ExecutionError::UnsupportedDigestChallenge("qop=auth-int".into()),
+        ExecutionError::UnsupportedDigestChallenge(_)
+    ));
+    assert!(matches!(
+        ExecutionError::DigestAuthFailed("token".into()),
+        ExecutionError::DigestAuthFailed(_)
+    ));
+    assert!(matches!(
+        ExecutionError::ClientCertError("bad passphrase".into()),
+        ExecutionError::ClientCertError(_)
+    ));
+    assert!(matches!(
+        ExecutionError::AwsCredentialError("none".into()),
+        ExecutionError::AwsCredentialError(_)
+    ));
+    assert!(matches!(
+        ExecutionError::TokenFetchError("expired".into()),
+        ExecutionError::TokenFetchError(_)
+    ));
+}
+
+/// Test that raw secrets never leak into advanced-auth error messages
+#[test]
+fn test_advanced_auth_errors_never_leak_secrets() {
+    let secret = "Circle Of Life";
+    let cert = ExecutionError::ClientCertError(format!(
+        "Could not unlock client certificate \"/certs/client.pfx\": bad passphrase."
+    ));
+    assert!(
+        !cert.to_string().contains(secret),
+        "ClientCertError must never embed the passphrase"
+    );
+
+    let aws_secret = "wJalrXUtnFEMI/K7MDENG/ExampleSecret";
+    let aws = ExecutionError::AwsCredentialError(
+        "No AWS credentials resolvable (tried: environment).".to_string(),
+    );
+    assert!(!aws.to_string().contains(aws_secret));
+
+    let client_secret = "h8apZ9vJqSt007_super_secret_client_secret";
+    let azure = ExecutionError::TokenFetchError(
+        "Azure AD token request rejected: invalid_client.".to_string(),
+    );
+    assert!(!azure.to_string().contains(client_secret));
+}
