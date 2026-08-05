@@ -21,8 +21,17 @@ const NAME_MARKERS: &[&str] = &[
     "key",
 ];
 
-/// Text-shaped secrets that are masked inside longer strings.
-const TEXT_MARKERS: &[&str] = &["secret=", "passphrase=", "client_secret"];
+/// Text-shaped secrets that are masked inside longer strings. These mirror the
+/// header [`NAME_MARKERS`] so a SigV4 token/credential/signature or any other
+/// `key=value`-shaped credential is masked even if it slips into free text.
+const TEXT_MARKERS: &[&str] = &[
+    "secret=",
+    "passphrase=",
+    "client_secret",
+    "security-token=",
+    "credential=",
+    "signature=",
+];
 
 /// The single credential-redaction boundary. Stateless, cheap to construct.
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,21 +48,45 @@ impl CredentialRedactor {
     }
 
     /// Redact any text that may embed credential material.
+    ///
+    /// Two shapes are masked: (1) `name: value` header lines whose name is a
+    /// sensitive header ([`Self::is_sensitive_header`]), and (2) free-text
+    /// `marker=value` sequences ([`TEXT_MARKERS`]).
     pub fn redact_text(&self, text: &str) -> String {
-        let mut out = text.to_string();
-        for marker in TEXT_MARKERS {
-            if let Some(idx) = out.find(marker) {
-                let rest = &out[idx + marker.len()..];
-                let end = rest.find([' ', '\n', ',', '"']).unwrap_or(rest.len());
-                let mut masked = String::with_capacity(out.len());
-                masked.push_str(&out[..idx + marker.len()]);
-                masked.push_str(REDACTED);
-                masked.push_str(&rest[end..]);
-                out = masked;
-                break;
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut out = String::with_capacity(text.len());
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
             }
+            out.push_str(&self.redact_line(line));
         }
         out
+    }
+
+    /// Mask credential material within a single line.
+    fn redact_line(&self, line: &str) -> String {
+        // Shape (1): a `name: value` header line with a sensitive name.
+        if let Some(colon) = line.find(':') {
+            let name = line[..colon].trim();
+            if self.is_sensitive_header(name) {
+                return format!("{}{}", &line[..colon + 1], REDACTED);
+            }
+        }
+        // Shape (2): `marker=value` free-text sequences.
+        let lower = line.to_ascii_lowercase();
+        for marker in TEXT_MARKERS {
+            if let Some(idx) = lower.find(marker) {
+                let rest = &line[idx + marker.len()..];
+                let end = rest.find([' ', '\n', ',', '"']).unwrap_or(rest.len());
+                let mut masked = String::with_capacity(line.len());
+                masked.push_str(&line[..idx + marker.len()]);
+                masked.push_str(REDACTED);
+                masked.push_str(&rest[end..]);
+                return masked;
+            }
+        }
+        line.to_string()
     }
 
     /// Whether a header name should be masked entirely.
