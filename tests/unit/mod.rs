@@ -1,5 +1,6 @@
 //! Unit tests for zed-rest-client
 
+mod auth_digest_test;
 mod auth_provider_test;
 mod cancel_rerun_test;
 mod error_handler_test;

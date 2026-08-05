@@ -62,12 +62,12 @@ description: "Task list for Advanced Authentication (Digest, SSL Certs, AWS SigV
 
 ### Tests for User Story 1 (failing-first) ⚠️
 
-- [ ] T010 [P] [US1] Unit tests for RFC 7616 challenge parsing + response computation in `tests/unit/auth_digest_test.rs` — include the RFC 7616 known-answer vector (username `Mufasa`, realm `testrealm@host.com`, password `Circle Of Life`, GET `/dir/index.html`), asserting the exact printed `response` value
-- [ ] T011 [P] [US1] Unit tests for `cnonce`/`nc` behavior in `tests/unit/auth_digest_test.rs` — fresh `cnonce` per challenge, `nc` monotonic 00000001→00000002 across requests on the same nonce, reset on a new nonce, `stale=true` triggers one re-challenge, unsupported `algorithm`/`qop` → `UnsupportedDigestChallenge`
+- [x] T010 [P] [US1] Unit tests for RFC 7616 challenge parsing + response computation in `tests/unit/auth_digest_test.rs` — include the RFC 7616 known-answer vector (username `Mufasa`, realm `testrealm@host.com`, password `Circle Of Life`, GET `/dir/index.html`), asserting the exact printed `response` value
+- [x] T011 [P] [US1] Unit tests for `cnonce`/`nc` behavior in `tests/unit/auth_digest_test.rs` — fresh `cnonce` per challenge, `nc` monotonic 00000001→00000002 across requests on the same nonce, reset on a new nonce, `stale=true` triggers one re-challenge, unsupported `algorithm`/`qop` → `UnsupportedDigestChallenge`
 
 ### Implementation for User Story 1
 
-- [ ] T012 [US1] Implement `DigestAuthProvider` with `DigestState` in `src/auth/digest.rs` (T3): parse challenge params (realm, nonce, opaque, qop, algorithm with quoted-value support), compute `MD5` response per RFC 7616 §3.4 via `md-5`, generate `cnonce`/track `nc`, safe default when `qop` omitted (depends on T004, T005)
+- [x] T012 [US1] Implement `DigestAuthProvider` with `DigestState` in `src/auth/digest.rs` (T3): parse challenge params (realm, nonce, opaque, qop, algorithm with quoted-value support), compute `MD5` response per RFC 7616 §3.4 via `md-5`, generate `cnonce`/track `nc`, safe default when `qop` omitted (depends on T004, T005)
 - [ ] T013 [US1] Implement the digest interception + retry loop in `src/executor.rs`/`src/http/executor.rs`: dispatch unauthenticated (`ChallengeAwaited`), detect `WWW-Authenticate: Digest` via response headers, compute + re-prepare + re-dispatch exactly once per challenge; still-401 or malformed challenge → `DigestAuthFailed` (depends on T012)
 - [ ] T014 [US1] Register `@auth digest` → `DigestAuthProvider` in `src/auth/provider.rs` and make `prepare` return `ChallengeAwaited` for digest while resolving username/password via the Feature 4 variables engine (FR-011) (depends on T007, T013)
 

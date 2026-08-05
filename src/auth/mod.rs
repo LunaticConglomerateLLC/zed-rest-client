@@ -8,10 +8,12 @@
 
 pub mod client_cert;
 pub mod config;
+pub mod digest;
 pub mod provider;
 pub mod redactor;
 
 pub use client_cert::ClientIdentity;
 pub use config::AuthConfig;
+pub use digest::DigestAuthProvider;
 pub use provider::{AuthPreparation, AuthProvider, DirectiveAuthProvider};
 pub use redactor::CredentialRedactor;
