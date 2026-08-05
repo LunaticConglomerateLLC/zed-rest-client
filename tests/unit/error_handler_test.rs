@@ -247,12 +247,15 @@ fn test_advanced_auth_error_variants_display() {
     let unsupported = ExecutionError::UnsupportedDigestChallenge(
         "algorithm=SHA-256 is not supported".to_string(),
     );
-    assert!(unsupported.to_string().contains("Unsupported digest challenge"));
+    assert!(unsupported
+        .to_string()
+        .contains("Unsupported digest challenge"));
 
-    let digest_failed = ExecutionError::DigestAuthFailed(
-        "server re-challenged after retry".to_string(),
-    );
-    assert!(digest_failed.to_string().contains("Digest authentication failed"));
+    let digest_failed =
+        ExecutionError::DigestAuthFailed("server re-challenged after retry".to_string());
+    assert!(digest_failed
+        .to_string()
+        .contains("Digest authentication failed"));
     assert!(digest_failed.to_string().contains("re-challenged"));
 
     let cert = ExecutionError::ClientCertError(
@@ -304,9 +307,9 @@ fn test_advanced_auth_error_variants_matches() {
 #[test]
 fn test_advanced_auth_errors_never_leak_secrets() {
     let secret = "Circle Of Life";
-    let cert = ExecutionError::ClientCertError(format!(
-        "Could not unlock client certificate \"/certs/client.pfx\": bad passphrase."
-    ));
+    let cert = ExecutionError::ClientCertError(
+        "Could not unlock client certificate \"/certs/client.pfx\": bad passphrase.".to_string(),
+    );
     assert!(
         !cert.to_string().contains(secret),
         "ClientCertError must never embed the passphrase"

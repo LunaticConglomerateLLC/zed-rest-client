@@ -26,6 +26,7 @@
 
 #![deny(clippy::all)]
 
+pub mod auth;
 mod config;
 mod error_handler;
 mod executor;
@@ -40,6 +41,7 @@ use std::ops::Deref;
 use zed_extension_api as zed;
 
 // Re-export main types for external use if needed
+pub use auth::{AuthPreparation, AuthProvider, CredentialRedactor};
 pub use config::{EngineConfig, ExecutionMode, PanelConfig};
 pub use error_handler::{ExecutionError, RequestParseError};
 pub use executor::{resolve_request, RequestExecution};

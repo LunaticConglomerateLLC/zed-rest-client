@@ -36,6 +36,12 @@ chrono = { version = "0.4", features = ["serde"] }
 # Error handling per research.md.
 anyhow = "1.0"
 thiserror = "1.0"
+md-5 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+sha1 = "0.11"
+pem = "4.0"
+pkcs12 = "0.1"
 
 # NOTE: reqwest + tokio are intentionally NOT included in Phase 1.
 # Phase 1 delegates HTTP execution to an external tool (httpYac/kulala_cli) via

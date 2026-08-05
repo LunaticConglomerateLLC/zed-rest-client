@@ -1,0 +1,15 @@
+//! Unified authentication providers (Feature 005).
+//!
+//! The [`AuthProvider`] seam (FR-010) wraps the Feature 4 Basic/Bearer logic from
+//! [`crate::variables::auth`] and adds Digest, SSL client-cert, AWS SigV4 and
+//! Azure AD providers. Every provider decorates a fully variable-resolved
+//! [`NativeHttpRequest`] between resolution and dispatch, and all output funnels
+//! through [`CredentialRedactor`] so raw secrets never reach logs.
+
+pub mod config;
+pub mod provider;
+pub mod redactor;
+
+pub use config::AuthConfig;
+pub use provider::{AuthPreparation, AuthProvider, DirectiveAuthProvider};
+pub use redactor::CredentialRedactor;
