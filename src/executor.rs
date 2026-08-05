@@ -105,6 +105,57 @@ pub fn resolve_request(
     (resolved, ResolutionReport { entries, failed })
 }
 
+/// The HTTP method name for RFC 7616 (the Zed host enum has no `as_str`).
+fn method_str(method: &zed_extension_api::http_client::HttpMethod) -> &'static str {
+    use zed_extension_api::http_client::HttpMethod as M;
+    match method {
+        M::Get => "GET",
+        M::Head => "HEAD",
+        M::Post => "POST",
+        M::Put => "PUT",
+        M::Delete => "DELETE",
+        M::Options => "OPTIONS",
+        M::Patch => "PATCH",
+    }
+}
+
+/// The RFC 7616 request-target: the URL path (plus optional query), without
+/// scheme/host/credentials.
+fn request_uri(url: &str) -> String {
+    let without_scheme = match url.find("://") {
+        Some(idx) => &url[idx + 3..],
+        None => url,
+    };
+    let path_start = without_scheme.find('/').unwrap_or(without_scheme.len());
+    let path = &without_scheme[path_start..];
+    if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Extract a `Digest` challenge value from response headers, if present.
+///
+/// The host exposes no status code, so presence of a `WWW-Authenticate` header
+/// naming the Digest scheme is the interception signal (research.md #1).
+fn digest_challenge(headers: &HashMap<String, String>) -> Option<String> {
+    let value = headers.iter().find_map(|(name, value)| {
+        if name.eq_ignore_ascii_case("WWW-Authenticate") {
+            Some(value.as_str())
+        } else {
+            None
+        }
+    })?;
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("digest") {
+        Some(trimmed["Digest".len()..].trim_start().to_string())
+    } else {
+        None
+    }
+}
+
 /// Map the first failed resolution entry to a blocking [`ExecutionError`].
 ///
 /// Dynamic failures surface as `InvalidDynamicArgs`; circular references as
@@ -193,7 +244,7 @@ impl RequestExecution {
             self.request = resolved_request;
         }
 
-        let native_request = match NativeHttpRequest::try_from(&self.request) {
+        let mut native_request = match NativeHttpRequest::try_from(&self.request) {
             Ok(request) => request,
             Err(e) => return self.fail(e),
         };
@@ -203,18 +254,50 @@ impl RequestExecution {
             return self.fail(ExecutionError::ToolNotInstalled("httpYac".to_string()));
         }
 
+        // Feature 005: an advanced auth config decorates the request before
+        // dispatch (contracts/auth.providers.md). Digest and friends signal
+        // `ChallengeAwaited` so the executor performs the 401 interception /
+        // retry handshake; the concrete provider is built from the RESOLVED
+        // config (FR-011 — `{{username}}`/`{{password}}` are already substituted).
+        let mut provider = self.build_auth_provider()?;
+
         let started = chrono::Utc::now();
         let execution_time_ms = started.timestamp_millis();
         let request_id = format!("{}:{}", self.request.file_number, self.request.line_range.0);
 
-        let http_response = match execute_native_limited(
-            native_request,
-            execution_time_ms as u64,
-            request_id,
-            body_limit,
-        ) {
-            Ok(response) => response,
-            Err(e) => return self.fail(e),
+        // Ready providers decorate the request once and dispatch.
+        let prep = match &mut provider {
+            Some(p) => match p.prepare(&mut native_request) {
+                Ok(prep) => prep,
+                Err(e) => return self.fail(e),
+            },
+            None => crate::auth::AuthPreparation::Ready,
+        };
+
+        let http_response = match prep {
+            crate::auth::AuthPreparation::Ready => {
+                match execute_native_limited(
+                    native_request,
+                    execution_time_ms as u64,
+                    request_id,
+                    body_limit,
+                ) {
+                    Ok(response) => response,
+                    Err(e) => return self.fail(e),
+                }
+            }
+            crate::auth::AuthPreparation::ChallengeAwaited => {
+                match self.digest_handshake(
+                    provider,
+                    &mut native_request,
+                    execution_time_ms as u64,
+                    &request_id,
+                    body_limit,
+                ) {
+                    Ok(response) => response,
+                    Err(e) => return self.fail(e),
+                }
+            }
         };
 
         let mut response = http_response;
@@ -226,6 +309,118 @@ impl RequestExecution {
         self.end_time = Some(ended.timestamp());
 
         Ok(())
+    }
+
+    /// Construct the concrete [`AuthProvider`] for the request's advanced auth
+    /// config, if any. Credentials arrive already resolved from the variable
+    /// engine (`auth_config` holds final values after `resolve_request`).
+    /// Client-cert config validation (e.g. `@cert-pass` without `@cert`) also
+    /// surfaces here as [`ExecutionError::InvalidAuthDirective`].
+    fn build_auth_provider(
+        &self,
+    ) -> Result<Option<Box<dyn crate::auth::AuthProvider>>, ExecutionError> {
+        use crate::auth::{config::AuthConfig, AuthProvider};
+
+        let Some(config) = self.request.auth_config().cloned() else {
+            return Ok(None);
+        };
+
+        let provider: Box<dyn AuthProvider> = match config {
+            AuthConfig::Digest { username, password } => {
+                Box::new(crate::auth::DigestAuthProvider::new(username, password))
+            }
+            AuthConfig::ClientCert { path: None, .. } => {
+                return Err(ExecutionError::InvalidAuthDirective(
+                    "@cert-pass requires an @cert directive.".to_string(),
+                ))
+            }
+            // Cert loader (T017) validates & loads the identity; attach happens
+            // via the dormant seam once the host exposes a TLS API.
+            AuthConfig::ClientCert { path: Some(_), .. } => {
+                Box::new(crate::auth::ClientCertAuthProvider::from_config(&config))
+            }
+            AuthConfig::AwsSigV4 { .. } => {
+                return Err(ExecutionError::AwsCredentialError(
+                    "AWS SigV4 is wired at T023.".to_string(),
+                ))
+            }
+            AuthConfig::AzureAd { .. } => {
+                return Err(ExecutionError::TokenFetchError(
+                    "Azure AD is wired at T028.".to_string(),
+                ))
+            }
+        };
+
+        Ok(Some(provider))
+    }
+
+    /// Execute the digest 401-interception handshake: dispatch the raw request,
+    /// observe a `WWW-Authenticate: Digest` challenge, compute the RFC 7616
+    /// header, and re-dispatch exactly once. A residual challenge or a malformed
+    /// challenge surfaces as [`ExecutionError::DigestAuthFailed`].
+    ///
+    /// The host `http-response` exposes no status code in 0.1.0, so the challenge
+    /// is detected via the response *headers* (research.md #1).
+    #[allow(clippy::too_many_arguments)]
+    fn digest_handshake(
+        &self,
+        mut provider: Option<Box<dyn crate::auth::AuthProvider>>,
+        native_request: &mut NativeHttpRequest,
+        execution_time_ms: u64,
+        request_id: &str,
+        body_limit: usize,
+    ) -> Result<HttpResponse, ExecutionError> {
+        let method = method_str(&native_request.method);
+        let uri = request_uri(&self.request.url);
+        let uri = uri.as_str();
+
+        // First dispatch: unauthenticated.
+        let first = execute_native_limited(
+            native_request.clone(),
+            execution_time_ms,
+            request_id.to_string(),
+            body_limit,
+        )?;
+
+        // Only Digest providers can consume a challenge; anything else that
+        // claimed ChallengeAwaited is a contract violation we surface plainly.
+        let Some(provider) = provider.as_mut() else {
+            return Ok(first);
+        };
+
+        let Some(challenge) = digest_challenge(&first.headers) else {
+            return Ok(first);
+        };
+
+        let header_value = match provider.handle_challenge(&challenge, method, uri) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(first),
+            Err(e) => return Err(e),
+        };
+
+        // Re-prepare: strip any stale Authorization, then re-dispatch once.
+        native_request
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+        native_request
+            .headers
+            .push(("Authorization".to_string(), header_value));
+
+        let second = execute_native_limited(
+            native_request.clone(),
+            execution_time_ms,
+            request_id.to_string(),
+            body_limit,
+        )?;
+
+        if digest_challenge(&second.headers).is_some() {
+            return Err(ExecutionError::DigestAuthFailed(
+                "Digest authentication failed after retry: server re-issued a challenge."
+                    .to_string(),
+            ));
+        }
+
+        Ok(second)
     }
 
     /// Mark the execution as failed, storing the error and the end time.

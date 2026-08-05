@@ -27,6 +27,18 @@ pub trait AuthProvider {
     fn scheme_name(&self) -> &str;
     /// Decorate `request` in place, or signal a challenge-aware retry flow.
     fn prepare(&self, request: &mut NativeHttpRequest) -> Result<AuthPreparation, ExecutionError>;
+    /// Compute credentials from a server challenge (challenge-aware schemes).
+    ///
+    /// Returns the value for the `Authorization` header. The default
+    /// implementation ignores challenges — only Digest overrides this.
+    fn handle_challenge(
+        &mut self,
+        _challenge: &str,
+        _method: &str,
+        _uri: &str,
+    ) -> Result<Option<String>, ExecutionError> {
+        Ok(None)
+    }
 }
 
 /// Basic/Bearer adapter wrapping the Feature 4 directive logic

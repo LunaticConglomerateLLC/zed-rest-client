@@ -68,8 +68,8 @@ description: "Task list for Advanced Authentication (Digest, SSL Certs, AWS SigV
 ### Implementation for User Story 1
 
 - [x] T012 [US1] Implement `DigestAuthProvider` with `DigestState` in `src/auth/digest.rs` (T3): parse challenge params (realm, nonce, opaque, qop, algorithm with quoted-value support), compute `MD5` response per RFC 7616 §3.4 via `md-5`, generate `cnonce`/track `nc`, safe default when `qop` omitted (depends on T004, T005)
-- [ ] T013 [US1] Implement the digest interception + retry loop in `src/executor.rs`/`src/http/executor.rs`: dispatch unauthenticated (`ChallengeAwaited`), detect `WWW-Authenticate: Digest` via response headers, compute + re-prepare + re-dispatch exactly once per challenge; still-401 or malformed challenge → `DigestAuthFailed` (depends on T012)
-- [ ] T014 [US1] Register `@auth digest` → `DigestAuthProvider` in `src/auth/provider.rs` and make `prepare` return `ChallengeAwaited` for digest while resolving username/password via the Feature 4 variables engine (FR-011) (depends on T007, T013)
+- [x] T013 [US1] Implement the digest interception + retry loop in `src/executor.rs`/`src/http/executor.rs`: dispatch unauthenticated (`ChallengeAwaited`), detect `WWW-Authenticate: Digest` via response headers, compute + re-prepare + re-dispatch exactly once per challenge; still-401 or malformed challenge → `DigestAuthFailed` (depends on T012)
+- [x] T014 [US1] Register `@auth digest` → `DigestAuthProvider` in `src/auth/provider.rs` and make `prepare` return `ChallengeAwaited` for digest while resolving username/password via the Feature 4 variables engine (FR-011) (depends on T007, T013)
 
 **Checkpoint**: User Story 1 (Digest) is fully functional and testable independently — MVP delivery point.
 

@@ -58,6 +58,11 @@ impl DigestAuthProvider {
         self.handle_challenge_with_cnonce(challenge, method, uri, &cnonce)
     }
 
+    /// The nonce of the challenge most recently completed, if any.
+    pub fn current_nonce(&self) -> Option<&str> {
+        self.state.current_nonce.as_deref()
+    }
+
     /// Deterministic entry point used by tests and single-flight retries:
     /// `handle_challenge` with an explicitly supplied cnonce.
     pub fn handle_challenge_with_cnonce(
@@ -126,6 +131,29 @@ impl DigestAuthProvider {
         let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
         let mix = nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         format!("{mix:016x}")
+    }
+}
+
+impl crate::auth::provider::AuthProvider for DigestAuthProvider {
+    fn scheme_name(&self) -> &str {
+        "digest"
+    }
+
+    fn prepare(
+        &self,
+        _request: &mut crate::http::client::NativeHttpRequest,
+    ) -> Result<crate::auth::provider::AuthPreparation, ExecutionError> {
+        Ok(crate::auth::provider::AuthPreparation::ChallengeAwaited)
+    }
+
+    fn handle_challenge(
+        &mut self,
+        challenge: &str,
+        method: &str,
+        uri: &str,
+    ) -> Result<Option<String>, ExecutionError> {
+        let value = self.handle_challenge(challenge, method, uri)?;
+        Ok(Some(value))
     }
 }
 
