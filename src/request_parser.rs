@@ -98,6 +98,12 @@ pub struct HttpRequest {
     /// `@auth none` maps to `Some(AuthDirective::None)` so an explicit "none"
     /// is distinguished from "no directive declared at all".
     auth: Option<crate::variables::auth::AuthDirective>,
+    /// Optional advanced-auth configuration from `@auth digest`, `@cert`,
+    /// `@cert-pass`, `@aws-sign-v4` or `@azure-ad` directives (Feature 005).
+    ///
+    /// Mutual with `auth`: at most one provider per request block, and the last
+    /// `@`-auth directive wins (contracts/auth.providers.md).
+    auth_config: Option<crate::auth::config::AuthConfig>,
 }
 
 /// Builder for constructing HttpRequest instances
@@ -113,6 +119,7 @@ pub struct HttpRequestBuilder {
     file_number: Option<usize>,
     captures: Vec<crate::variables::response_store::CaptureDef>,
     auth: Option<crate::variables::auth::AuthDirective>,
+    auth_config: Option<crate::auth::config::AuthConfig>,
 }
 
 impl HttpRequestBuilder {
@@ -131,6 +138,7 @@ impl HttpRequestBuilder {
             file_number: None,
             captures: Vec::new(),
             auth: None,
+            auth_config: None,
         }
     }
 
@@ -196,6 +204,7 @@ impl HttpRequestBuilder {
             file_number: self.file_number.unwrap_or(0),
             captures: self.captures,
             auth: self.auth,
+            auth_config: self.auth_config,
         }
     }
 
@@ -208,6 +217,12 @@ impl HttpRequestBuilder {
     /// Set the auth directive parsed from an `@auth` line (US5).
     pub fn auth(mut self, auth: Option<crate::variables::auth::AuthDirective>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Set the advanced-auth configuration parsed from Feature 005 directives.
+    pub fn auth_config(mut self, auth_config: Option<crate::auth::config::AuthConfig>) -> Self {
+        self.auth_config = auth_config;
         self
     }
 }
@@ -241,6 +256,11 @@ impl HttpRequest {
     /// Optional auth directive parsed from an `@auth` line (US5).
     pub fn auth_directive(&self) -> Option<&crate::variables::auth::AuthDirective> {
         self.auth.as_ref()
+    }
+
+    /// Optional advanced-auth configuration (Feature 005).
+    pub fn auth_config(&self) -> Option<&crate::auth::config::AuthConfig> {
+        self.auth_config.as_ref()
     }
 }
 
@@ -411,44 +431,142 @@ impl FileContext {
     /// is later dropped as a non-header directive). Values retain any
     /// `{{variable}}` references for resolution at dispatch time.
     fn parse_auth_line(trimmed: &str) -> Option<crate::variables::auth::AuthDirective> {
+        // `@auth digest` is handled by the advanced-directive parser; leave the
+        // `auth` field untouched so at most one provider is registered per block.
+        if digest_directive(trimmed) {
+            return None;
+        }
+        parse_auth_directive(trimmed)
+    }
+
+    /// Parse an `@cert`, `@cert-pass`, `@aws-sign-v4` or `@azure-ad` line into
+    /// an [`AuthConfig`] (Feature 005).
+    ///
+    /// Returns `None` for lines that do not follow an advanced-auth grammar.
+    /// Only `@auth digest` among the `@auth` schemes is advanced; it carries no
+    /// arguments and reads credentials from variables at execution time.
+    fn parse_advanced_auth_line(trimmed: &str) -> Option<crate::auth::config::AuthConfig> {
         let body = trimmed[1..].trim_start();
         let mut parts = body.split_whitespace();
         let kind = parts.next()?;
-        if !kind.eq_ignore_ascii_case("auth") {
+        if kind.eq_ignore_ascii_case("auth") {
+            let scheme = parts.next()?.to_ascii_lowercase();
+            if scheme == "digest" {
+                if parts.next().is_some() {
+                    return None;
+                }
+                return Some(crate::auth::config::AuthConfig::Digest {
+                    username: "{{username}}".to_string(),
+                    password: "{{password}}".to_string(),
+                });
+            }
             return None;
         }
-        let scheme = parts.next()?.to_ascii_lowercase();
-        match scheme.as_str() {
-            "none" => {
+        match kind.to_ascii_lowercase().as_str() {
+            "cert" => {
+                let path = parts.next()?;
                 if parts.next().is_some() {
                     return None;
                 }
-                Some(crate::variables::auth::AuthDirective::None)
-            }
-            "basic" => {
-                let username = parts.next()?;
-                let password = parts.next()?;
-                if parts.next().is_some() {
-                    return None;
-                }
-                Some(crate::variables::auth::AuthDirective::Basic {
-                    username: username.to_string(),
-                    password: password.to_string(),
+                Some(crate::auth::config::AuthConfig::ClientCert {
+                    path: Some(path.to_string()),
+                    cert_pass: None,
                 })
             }
-            "bearer" => {
-                let token = parts.next()?;
+            "cert-pass" => {
+                let cert_pass = parts.next()?;
                 if parts.next().is_some() {
                     return None;
                 }
-                Some(crate::variables::auth::AuthDirective::Bearer {
-                    token: token.to_string(),
+                Some(crate::auth::config::AuthConfig::ClientCert {
+                    path: None,
+                    cert_pass: Some(cert_pass.to_string()),
+                })
+            }
+            "aws-sign-v4" => {
+                let region = parts.next()?;
+                let service = parts.next()?;
+                let profile = parts.next();
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::auth::config::AuthConfig::AwsSigV4 {
+                    region: region.to_string(),
+                    service: service.to_string(),
+                    profile: profile.map(|p| p.to_string()),
+                })
+            }
+            "azure-ad" => {
+                let tenant = parts.next()?;
+                let client_id = parts.next()?;
+                let client_secret = parts.next()?;
+                let scope = parts.next();
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(crate::auth::config::AuthConfig::AzureAd {
+                    tenant: tenant.to_string(),
+                    client_id: client_id.to_string(),
+                    client_secret: client_secret.to_string(),
+                    scope: scope.map(|s| s.to_string()),
                 })
             }
             _ => None,
         }
     }
+}
 
+/// True when `trimmed` is an `@auth digest` line (zero args).
+fn digest_directive(trimmed: &str) -> bool {
+    let body = trimmed[1..].trim_start();
+    let mut parts = body.split_whitespace();
+    if !parts.next().is_some_and(|k| k.eq_ignore_ascii_case("auth")) {
+        return false;
+    }
+    matches!(parts.next(), Some(s) if s.eq_ignore_ascii_case("digest"))
+}
+
+/// Wrapped form of the legacy inline [`parse_auth_line`] body.
+fn parse_auth_directive(trimmed: &str) -> Option<crate::variables::auth::AuthDirective> {
+    let body = trimmed[1..].trim_start();
+    let mut parts = body.split_whitespace();
+    let kind = parts.next()?;
+    if !kind.eq_ignore_ascii_case("auth") {
+        return None;
+    }
+    let scheme = parts.next()?.to_ascii_lowercase();
+    match scheme.as_str() {
+        "none" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(crate::variables::auth::AuthDirective::None)
+        }
+        "basic" => {
+            let username = parts.next()?;
+            let password = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(crate::variables::auth::AuthDirective::Basic {
+                username: username.to_string(),
+                password: password.to_string(),
+            })
+        }
+        "bearer" => {
+            let token = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(crate::variables::auth::AuthDirective::Bearer {
+                token: token.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+impl FileContext {
     /// Parse a request from a single line
     pub fn parse_request_from_line(
         line: &str,
@@ -497,12 +615,15 @@ impl FileContext {
         // First pass: strip declaration lines so they never leak into headers
         // or body content. `@name = response.body.path` becomes a capture;
         // `@auth basic …` / `@auth bearer …` / `@auth none` becomes the request's
-        // auth directive. Lines may precede the request line, sit among headers,
-        // or trail the body (quickstart scenarios 7, 10). Non-matching `@...`
-        // lines pass through untouched. Track each surviving line's original
-        // index so reported line numbers stay correct.
+        // auth directive; `@auth digest`, `@cert`, `@cert-pass`, `@aws-sign-v4`
+        // and `@azure-ad` become the request's advanced auth configuration.
+        // Lines may precede the request line, sit among headers, or trail the
+        // body (quickstart scenarios 7, 10). Non-matching `@...` lines pass
+        // through untouched. Track each surviving line's original index so
+        // reported line numbers stay correct.
         let mut captures: Vec<crate::variables::response_store::CaptureDef> = Vec::new();
         let mut auth: Option<crate::variables::auth::AuthDirective> = None;
+        let mut auth_config: Option<crate::auth::config::AuthConfig> = None;
         let mut content: Vec<(usize, &str)> = Vec::new();
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
@@ -511,8 +632,14 @@ impl FileContext {
                     captures.push(def);
                     continue;
                 }
+                if let Some(config) = Self::parse_advanced_auth_line(trimmed) {
+                    auth_config = Some(config);
+                    auth = None;
+                    continue;
+                }
                 if let Some(directive) = Self::parse_auth_line(trimmed) {
                     auth = Some(directive);
+                    auth_config = None;
                     continue;
                 }
             }
@@ -562,6 +689,7 @@ impl FileContext {
 
         // Update request with parsed headers, captures, auth and body
         request.auth = auth;
+        request.auth_config = auth_config;
         request.captures = captures;
         request.headers = headers;
         request.body = if body_lines.is_empty() {

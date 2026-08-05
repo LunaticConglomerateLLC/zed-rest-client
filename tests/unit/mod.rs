@@ -7,6 +7,7 @@ mod executor_contract_test;
 mod highlighting_test;
 mod main_test;
 mod panel_renderer_test;
+mod request_parser_auth_test;
 mod request_parser_test;
 mod response_formatter_test;
 mod save_response_test;
