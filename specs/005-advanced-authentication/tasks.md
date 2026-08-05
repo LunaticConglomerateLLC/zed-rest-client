@@ -104,15 +104,15 @@ description: "Task list for Advanced Authentication (Digest, SSL Certs, AWS SigV
 
 ### Tests for User Story 3 (failing-first) ⚠️
 
-- [ ] T020 [P] [US3] Unit tests for SigV4 canonical request + signing in `tests/unit/auth_aws_sigv4_test.rs` against the AWS SigV4 known-answer example (e.g. `GET /test.txt`), asserting `x-amz-date`, signed-headers list, and `Signature` hex byte-for-byte
-- [ ] T021 [P] [US3] Unit tests for `execute-api` and `dynamodb` canonical-request shapes + payload hash from real body bytes + `x-amz-security-token` presence in `tests/unit/auth_aws_sigv4_test.rs`
-- [ ] T022 [P] [US3] Unit tests for credential resolution order in `tests/unit/auth_aws_credentials_test.rs` (T6): inline → `AWS_*` process env → `~/.aws/credentials` (INI) honoring `AWS_PROFILE`/directive profile/`[default]`, malformed-file error, and blocked-execution `AwsCredentialError` listing sources attempted when none resolve (US3 AS4)
+- [x] T020 [P] [US3] Unit tests for SigV4 canonical request + signing in `tests/unit/auth_aws_sigv4_test.rs` against the AWS SigV4 known-answer example (e.g. `GET /test.txt`), asserting `x-amz-date`, signed-headers list, and `Signature` hex byte-for-byte
+- [x] T021 [P] [US3] Unit tests for `execute-api` and `dynamodb` canonical-request shapes + payload hash from real body bytes + `x-amz-security-token` presence in `tests/unit/auth_aws_sigv4_test.rs`
+- [x] T022 [P] [US3] Unit tests for credential resolution order in `tests/unit/auth_aws_credentials_test.rs` (T6): inline → `AWS_*` process env → `~/.aws/credentials` (INI) honoring `AWS_PROFILE`/directive profile/`[default]`, malformed-file error, and blocked-execution `AwsCredentialError` listing sources attempted when none resolve (US3 AS4)
 
 ### Implementation for User Story 3
 
-- [ ] T023 [US3] Implement `AwsSigV4AuthProvider` + `AwsSigningContext` in `src/auth/aws_sigv4.rs` (T5): canonical request, string-to-sign with `chrono` `%Y%m%dT%H%M%SZ`, signing-key derivation, hex HMAC signature via `sha2`/`hmac`/`sha1` (service-name hash), header decoration (depends on T004, T020 vectors)
-- [ ] T024 [US3] Implement `AwsCredentials` resolution chain in `src/auth/aws_credentials.rs` (T6): inline → `std::env::var` for `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`/`AWS_REGION` → `std::fs` INI parse of `~/.aws/credentials` (read-only, redacted) with profile selection; all sources attempted and listed on failure (depends on T022)
-- [ ] T025 [US3] Wire `@aws-sign-v4 <region> <service> [profile]` → `AwsSigV4AuthProvider` in `src/auth/provider.rs`; `prepare` signs headers (`Ready`); credentials may come from `{{aws_access_key_id}}`-style variables resolved first (FR-011) (depends on T007, T023, T024)
+- [x] T023 [US3] Implement `AwsSigV4AuthProvider` + `AwsSigningContext` in `src/auth/aws_sigv4.rs` (T5): canonical request, string-to-sign with `chrono` `%Y%m%dT%H%M%SZ`, signing-key derivation, hex HMAC signature via `sha2`/`hmac`/`sha1` (service-name hash), header decoration (depends on T004, T020 vectors)
+- [x] T024 [US3] Implement `AwsCredentials` resolution chain in `src/auth/aws_credentials.rs` (T6): inline → `std::env::var` for `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`/`AWS_REGION` → `std::fs` INI parse of `~/.aws/credentials` (read-only, redacted) with profile selection; all sources attempted and listed on failure (depends on T022)
+- [x] T025 [US3] Wire `@aws-sign-v4 <region> <service> [profile]` → `AwsSigV4AuthProvider` in `src/auth/provider.rs`; `prepare` signs headers (`Ready`); credentials may come from `{{aws_access_key_id}}`-style variables resolved first (FR-011) (depends on T007, T023, T024)
 
 **Checkpoint**: User Story 3 (SigV4) works independently; Stories 1–3 functional.
 

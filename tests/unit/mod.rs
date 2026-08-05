@@ -1,5 +1,7 @@
 //! Unit tests for zed-rest-client
 
+mod auth_aws_credentials_test;
+mod auth_aws_sigv4_test;
 mod auth_digest_test;
 mod auth_provider_test;
 mod cancel_rerun_test;

@@ -6,12 +6,16 @@
 //! [`NativeHttpRequest`] between resolution and dispatch, and all output funnels
 //! through [`CredentialRedactor`] so raw secrets never reach logs.
 
+pub mod aws_credentials;
+pub mod aws_sigv4;
 pub mod client_cert;
 pub mod config;
 pub mod digest;
 pub mod provider;
 pub mod redactor;
 
+pub use aws_credentials::{AwsCredentials, CredentialSource};
+pub use aws_sigv4::{AwsSigV4AuthProvider, AwsSigningContext};
 pub use client_cert::{ClientCertAuthProvider, ClientIdentity};
 pub use config::AuthConfig;
 pub use digest::DigestAuthProvider;

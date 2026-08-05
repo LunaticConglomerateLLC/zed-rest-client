@@ -135,6 +135,45 @@ fn request_uri(url: &str) -> String {
     }
 }
 
+/// Resolve the inline AWS credentials already substituted into the resolved
+/// request's `{{aws_access_key_id}}`-style variables (FR-007 source #1).
+///
+/// Values are read from the resolved request's explicit header lines (after the
+/// resolver ran), mirroring the executor's other credential flows; absent
+/// values fall back to the rest of the chain.
+fn inline_aws_credentials(
+    request: &HttpRequest,
+) -> Option<crate::auth::aws_credentials::InlineAwsCredentials> {
+    use crate::auth::aws_credentials::InlineAwsCredentials;
+
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let access_key_id = header("aws-access-key-id")?;
+    let secret_access_key = header("aws-secret-access-key")?;
+    // Session token is optional; a missing token falls back to the chain.
+    if access_key_id.is_empty() || secret_access_key.is_empty() {
+        return None;
+    }
+    Some(InlineAwsCredentials {
+        access_key_id: access_key_id.to_string(),
+        secret_access_key: secret_access_key.to_string(),
+        session_token: header("aws-session-token").map(ToOwned::to_owned),
+    })
+}
+
+/// Locate the home directory from the process environment (`HOME` on unix,
+/// `USERPROFILE` on Windows). The shared credentials file lives under it.
+fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+}
+
 /// Extract a `Digest` challenge value from response headers, if present.
 ///
 /// The host exposes no status code, so presence of a `WWW-Authenticate` header
@@ -339,9 +378,28 @@ impl RequestExecution {
             AuthConfig::ClientCert { path: Some(_), .. } => {
                 Box::new(crate::auth::ClientCertAuthProvider::from_config(&config))
             }
-            AuthConfig::AwsSigV4 { .. } => {
-                return Err(ExecutionError::AwsCredentialError(
-                    "AWS SigV4 is wired at T023.".to_string(),
+            AuthConfig::AwsSigV4 {
+                region,
+                service,
+                profile,
+            } => {
+                // Inline AWS credentials arrive already resolved from the
+                // variable engine (`{{aws_access_key_id}}`-style). They win the
+                // fixed chain (FR-007).
+                let inline = inline_aws_credentials(&self.request);
+                let credentials = crate::auth::aws_credentials::resolve_credentials(
+                    inline,
+                    Some(region.clone()),
+                    service.clone(),
+                    profile.clone(),
+                    &|key| std::env::var(key).ok(),
+                    home_dir().as_deref(),
+                )?;
+                let native_for_signing = NativeHttpRequest::try_from(&self.request)?;
+                Box::new(crate::auth::aws_sigv4::AwsSigV4AuthProvider::new(
+                    credentials,
+                    &native_for_signing,
+                    None,
                 ))
             }
             AuthConfig::AzureAd { .. } => {
