@@ -126,14 +126,14 @@ description: "Task list for Advanced Authentication (Digest, SSL Certs, AWS SigV
 
 ### Tests for User Story 4 (failing-first) ⚠️
 
-- [ ] T026 [P] [US4] Unit tests for token fetch + JSON parse + cache semantics in `tests/unit/auth_azure_ad_test.rs` against a local mock OAuth2 token endpoint (assert cache hit = no re-fetch, expiry = re-fetch, missing `expires_in` → conservative 300s default)
-- [ ] T027 [P] [US4] Unit tests for `TokenFetchError` paths in `tests/unit/auth_azure_ad_test.rs`: invalid client credentials, unknown tenant, network failure — each asserts the error message and logs contain NO `client_secret` value (via `CredentialRedactor`)
+- [x] T026 [P] [US4] Unit tests for token fetch + JSON parse + cache semantics in `tests/unit/auth_azure_ad_test.rs` against a local mock OAuth2 token endpoint (assert cache hit = no re-fetch, expiry = re-fetch, missing `expires_in` → conservative 300s default)
+- [x] T027 [P] [US4] Unit tests for `TokenFetchError` paths in `tests/unit/auth_azure_ad_test.rs`: invalid client credentials, unknown tenant, network failure — each asserts the error message and logs contain NO `client_secret` value (via `CredentialRedactor`)
 
 ### Implementation for User Story 4
 
-- [ ] T028 [US4] Implement `AzureAdAuthProvider` + `AzureTokenCache` in `src/auth/azure_ad.rs` (T7): POST token request (grant_type=client_credentials, optional scope) via native `http_client::fetch`, `serde_json` parse of `access_token`/`expires_in`, cache keyed `(tenant, client_id)` with `expires_at` and 300s default (depends on T004, T026)
-- [ ] T029 [US4] Hold the `AzureTokenCache` on `ZedRestClientExtension` state in `src/lib.rs` (in-memory, extension session lifecycle per FR-009) and pass it into `AzureAdAuthProvider` (depends on T028)
-- [ ] T030 [US4] Wire `@azure-ad <tenant> <client_id> <client_secret> [scope]` → `AzureAdAuthProvider` in `src/auth/provider.rs`; `prepare` obtains-or-reuses the token and injects `Authorization: Bearer`, resolving credentials via variables and redacting the secret (depends on T007, T028, T029)
+- [x] T028 [US4] Implement `AzureAdAuthProvider` + `AzureTokenCache` in `src/auth/azure_ad.rs` (T7): POST token request (grant_type=client_credentials, optional scope) via native `http_client::fetch`, `serde_json` parse of `access_token`/`expires_in`, cache keyed `(tenant, client_id)` with `expires_at` and 300s default (depends on T004, T026)
+- [x] T029 [US4] Hold the `AzureTokenCache` on `ZedRestClientExtension` state in `src/lib.rs` (in-memory, extension session lifecycle per FR-009) and pass it into `AzureAdAuthProvider` (depends on T028)
+- [x] T030 [US4] Wire `@azure-ad <tenant> <client_id> <client_secret> [scope]` → `AzureAdAuthProvider` in `src/auth/provider.rs`; `prepare` obtains-or-reuses the token and injects `Authorization: Bearer`, resolving credentials via variables and redacting the secret (depends on T007, T028, T029)
 
 **Checkpoint**: User Story 4 (Azure AD) works independently; all four stories functional.
 

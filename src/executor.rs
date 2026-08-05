@@ -235,6 +235,10 @@ pub struct RequestExecution {
     /// Resolution report from the variables pass (T022); retained so the
     /// slash-command layer can render it on failure.
     pub resolution_report: Option<ResolutionReport>,
+    /// Shared Azure AD token cache (T029), attached by the slash-command layer
+    /// so tokens survive across requests for the extension session.
+    pub azure_token_cache:
+        Option<std::sync::Arc<std::sync::Mutex<crate::auth::azure_ad::AzureTokenCache>>>,
 }
 
 impl RequestExecution {
@@ -248,6 +252,7 @@ impl RequestExecution {
             start_time: None,
             end_time: None,
             resolution_report: None,
+            azure_token_cache: None,
         }
     }
 
@@ -402,9 +407,27 @@ impl RequestExecution {
                     None,
                 ))
             }
-            AuthConfig::AzureAd { .. } => {
-                return Err(ExecutionError::TokenFetchError(
-                    "Azure AD is wired at T028.".to_string(),
+            AuthConfig::AzureAd {
+                tenant,
+                client_id,
+                client_secret,
+                scope,
+            } => {
+                // Shared in-memory cache (extension session lifecycle). A
+                // fallback cache is created when the caller did not supply one
+                // (e.g. unit tests), so the provider is always safe to build.
+                let cache = match &self.azure_token_cache {
+                    Some(cache) => cache.clone(),
+                    None => std::sync::Arc::new(std::sync::Mutex::new(
+                        crate::auth::azure_ad::AzureTokenCache::new(),
+                    )),
+                };
+                Box::new(crate::auth::azure_ad::AzureAdAuthProvider::new(
+                    tenant,
+                    client_id,
+                    client_secret,
+                    scope,
+                    cache,
                 ))
             }
         };
