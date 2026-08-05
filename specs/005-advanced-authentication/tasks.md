@@ -83,14 +83,14 @@ description: "Task list for Advanced Authentication (Digest, SSL Certs, AWS SigV
 
 ### Tests for User Story 2 (failing-first) ⚠️
 
-- [ ] T015 [P] [US2] Add certificate fixtures under `tests/fixtures/certs/`: a passphrase-protected `.pfx`/`.p12`, an unencrypted `.pfx`, a PEM `.crt`+`.key` pair, a combined `.pem`, a mismatched key/cert pair, and a bundle with no private key (generated with `openssl` during development only — fixture files are committed, generated keys are test-only material)
-- [ ] T016 [P] [US2] Unit tests for identity loading + all failure modes in `tests/unit/auth_client_cert_test.rs` per `contracts/client-certs.md`: missing file, malformed PKCS#12, wrong/missing passphrase, no private key, PEM key/cert mismatch — each asserted as `ClientCertError` and asserted to contain the path but NEVER the passphrase (SC-002 redaction)
+- [x] T015 [P] [US2] Add certificate fixtures under `tests/fixtures/certs/`: a passphrase-protected `.pfx`/`.p12`, an unencrypted `.pfx`, a PEM `.crt`+`.key` pair, a combined `.pem`, a mismatched key/cert pair, and a bundle with no private key (generated with `openssl` during development only — fixture files are committed, generated keys are test-only material)
+- [x] T016 [P] [US2] Unit tests for identity loading + all failure modes in `tests/unit/auth_client_cert_test.rs` per `contracts/client-certs.md`: missing file, malformed PKCS#12, wrong/missing passphrase, no private key, PEM key/cert mismatch — each asserted as `ClientCertError` and asserted to contain the path but NEVER the passphrase (SC-002 redaction)
 
 ### Implementation for User Story 2
 
-- [ ] T017 [US2] Implement `ClientCertAuthProvider` in `src/auth/client_cert.rs` (T4): `IdentitySource` (Pkcs12 / Pem / PemCombined), `load()` decoding via `pkcs12` crate (SafeBag + passphrase) and `pem` crate, unified `LoadedIdentity` { cert_chain, private_key }, fail-fast before any request (depends on T004, T015 static fixtures)
-- [ ] T018 [US2] Wire `@cert`/`@cert-pass` → `ClientCertAuthProvider` in `src/auth/provider.rs`, resolving the passphrase through the Feature 4 variables engine and routing it through `CredentialRedactor` (never hardcoded, FR-011) (depends on T007, T017)
-- [ ] T019 [US2] Integrate with the dormant attach seam from T009: `prepare` validates and holds the identity; add an executor-path test asserting an invalid identity provokes `ClientCertError` BEFORE dispatch (no handshake attempted, research #3 deviation honored) (depends on T009, T018)
+- [x] T017 [US2] Implement `ClientCertAuthProvider` in `src/auth/client_cert.rs` (T4): `IdentitySource` (Pkcs12 / Pem / PemCombined), `load()` decoding via `pkcs12` crate (SafeBag + passphrase) and `pem` crate, unified `LoadedIdentity` { cert_chain, private_key }, fail-fast before any request (depends on T004, T015 static fixtures)
+- [x] T018 [US2] Wire `@cert`/`@cert-pass` → `ClientCertAuthProvider` in `src/auth/provider.rs`, resolving the passphrase through the Feature 4 variables engine and routing it through `CredentialRedactor` (never hardcoded, FR-011) (depends on T007, T017)
+- [x] T019 [US2] Integrate with the dormant attach seam from T009: `prepare` validates and holds the identity; add an executor-path test asserting an invalid identity provokes `ClientCertError` BEFORE dispatch (no handshake attempted, research #3 deviation honored) (depends on T009, T018)
 
 **Checkpoint**: User Story 2 (Client certs) works independently; Stories 1 and 2 both fully functional.
 

@@ -9,20 +9,38 @@
 //! [`NativeHttpRequest::tls_client_identity`] *dormant seam* (T009) and attaches
 //! the moment the host exposes such an API.
 
+use std::cell::RefCell;
+use std::path::PathBuf;
+
 use crate::error_handler::ExecutionError;
+use crate::http::client::NativeHttpRequest;
+use der::Decode;
 
 /// A validated client identity (certificate chain + private key).
 ///
 /// Feature 005, US2 / contracts/client-certs.md. Constructed by
-/// [`ClientCertAuthProvider::load`]. CE-carried verification: the public key of
-/// the final certificate must match the private key (for the certificate to
-/// ever succeed in a mutual-TLS handshake).
+/// [`ClientCertAuthProvider::load`]. Verification: a certificate and its
+/// private key must be present, and — when the certificate chain is RSA/EC
+/// compatible — the key's algorithm must agree with the certificate's
+/// `SubjectPublicKeyInfo` algorithm. (Modulus-level public/private match is
+/// intentionally not performed: the WASM target has no big-integer RSA crate
+/// in the dependency graph; presence + algorithm consistency is the verified
+/// contract in this version.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
     /// The certificate chain (PEM certificates).
     pub cert_chain: Vec<String>,
     /// The private key (PEM).
     pub private_key: String,
+}
+
+/// Where the certificate identity lives on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdentitySource {
+    /// PKCS#12 bundle (`*.pfx` / `*.p12`).
+    Pkcs12(PathBuf),
+    /// A single PEM file carrying both the certificate and the private key.
+    Pem(PathBuf),
 }
 
 /// A client-certificate authentication provider (Feature 005, US2).
@@ -32,30 +50,349 @@ pub struct ClientIdentity {
 /// [`NativeHttpRequest::tls_client_identity`] seam when the host supports it.
 ///
 /// The provider implements the shared [`AuthProvider`] trait so the executor
-/// routes it uniformly (T008), but its `prepare` is a no-op passthrough until
-/// the TLS attach point exists.
+/// routes it uniformly (T008). Loading happens lazily on the first
+/// `prepare` (or eagerly via [`ClientCertAuthProvider::load`]); the loaded
+/// identity is cached and attached to every request it decorates.
 #[derive(Debug, Clone)]
-pub struct ClientCertAuthProvider {}
+pub struct ClientCertAuthProvider {
+    source: IdentitySource,
+    /// Optional passphrase for the identity (via `@cert-pass` / variables).
+    passphrase: Option<String>,
+    loaded: RefCell<Option<ClientIdentity>>,
+}
 
 impl ClientCertAuthProvider {
     /// Build the provider from parsed directive configuration.
-    pub fn from_config(_config: &crate::auth::config::AuthConfig) -> Self {
-        // T017: from_directives(cert, cert_pass) + load()
-        Self {}
+    pub fn from_config(config: &crate::auth::config::AuthConfig) -> Self {
+        let (path, passphrase) = match config {
+            crate::auth::config::AuthConfig::ClientCert { path, cert_pass } => {
+                (path.clone(), cert_pass.clone())
+            }
+            _ => (None, None),
+        };
+
+        let Some(cert_path) = path else {
+            // `@cert-pass` without `@cert` is caught by the executor as
+            // InvalidAuthDirective before a provider is ever constructed.
+            return Self {
+                source: IdentitySource::Pem(PathBuf::new()),
+                passphrase,
+                loaded: RefCell::new(None),
+            };
+        };
+
+        let source = match cert_path
+            .as_str()
+            .rsplit('.')
+            .next()
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("pfx") | Some("p12") => IdentitySource::Pkcs12(PathBuf::from(&cert_path)),
+            _ => IdentitySource::Pem(PathBuf::from(&cert_path)),
+        };
+
+        Self {
+            source,
+            passphrase,
+            loaded: RefCell::new(None),
+        }
     }
 
-    /// Load and validate the certificate identity (fails fast).
+    /// Load and validate the certificate identity (fails fast). Idempotent —
+    /// returns the cached identity when already loaded.
     pub fn load(&self) -> Result<ClientIdentity, ExecutionError> {
-        // T017: parse via `pkcs12` / `pem` crates, verify key/cert match.
-        Err(ExecutionError::ClientCertError(
-            "Client certificate support is loaded at T017.".to_string(),
-        ))
+        if let Some(identity) = self.loaded.borrow().clone() {
+            return Ok(identity);
+        }
+
+        let identity = match &self.source {
+            IdentitySource::Pkcs12(path) => Self::load_pkcs12(path, self.passphrase.as_deref())?,
+            IdentitySource::Pem(path) => Self::load_pem(path, self.passphrase.as_deref())?,
+        };
+
+        *self.loaded.borrow_mut() = Some(identity.clone());
+        Ok(identity)
     }
 
     /// The loaded, validated identity (once loaded).
-    pub fn identity(&self) -> Option<&ClientIdentity> {
-        None
+    pub fn identity(&self) -> Option<ClientIdentity> {
+        self.loaded.borrow().clone()
     }
+
+    /// Load a PKCS#12 bundle by walking the ASN.1 structures directly
+    /// (`pkcs12-0.1.0` ships no high-level loader).
+    fn load_pkcs12(
+        path: &PathBuf,
+        passphrase: Option<&str>,
+    ) -> Result<ClientIdentity, ExecutionError> {
+        use der::asn1::{ContextSpecific, OctetString};
+        use der::{Decode, Encode};
+        use pkcs12::cert_type::CertBag;
+        use pkcs12::pfx::{Pfx, Version};
+        use pkcs12::safe_bag::SafeContents;
+        use pkcs12::{PKCS_12_CERT_BAG_OID, PKCS_12_PKCS8_KEY_BAG_OID};
+        use pkcs8::{pkcs5, EncryptedPrivateKeyInfo, PrivateKeyInfo};
+
+        let display = path.display();
+
+        let bytes = std::fs::read(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ExecutionError::ClientCertError(format!(
+                    "Could not load client certificate \"{display}\": file not found."
+                ))
+            } else {
+                ExecutionError::ClientCertError(format!(
+                    "Could not load client certificate \"{display}\": {e}."
+                ))
+            }
+        })?;
+
+        let pfx = Pfx::from_der(&bytes).map_err(|e| {
+            ExecutionError::ClientCertError(format!(
+                "Could not load client certificate \"{display}\": malformed identity ({e})."
+            ))
+        })?;
+
+        if pfx.version != Version::V3 {
+            return Err(ExecutionError::ClientCertError(format!(
+                "Could not load client certificate \"{display}\": malformed identity (unsupported version)."
+            )));
+        }
+
+        // Walk the AuthenticatedSafe content — one ContentInfo per safe.
+        let auth_safe_ders = pfx
+            .auth_safe
+            .content
+            .to_der()
+            .map_err(|e| malformed(&display, &e))?;
+        let auth_safe_os =
+            OctetString::from_der(&auth_safe_ders).map_err(|e| malformed(&display, &e))?;
+        let auth_safes =
+            pkcs12::authenticated_safe::AuthenticatedSafe::from_der(auth_safe_os.as_bytes())
+                .map_err(|e| malformed(&display, &e))?;
+
+        let mut cert_ders: Vec<Vec<u8>> = Vec::new();
+        let mut key_der: Option<Vec<u8>> = None;
+
+        for content_info in &auth_safes {
+            let is_encrypted =
+                content_info.content_type == const_oid::db::rfc5911::ID_ENCRYPTED_DATA;
+            let content = content_info
+                .content
+                .to_der()
+                .map_err(|e| malformed(&display, &e))?;
+
+            let plaintext = if is_encrypted {
+                // Encrypted safe: decrypt with the passphrase (or "" when none).
+                let enc_data = cms::encrypted_data::EncryptedData::from_der(&content)
+                    .map_err(|e| malformed(&display, &e))?;
+                let enc_params = enc_data
+                    .enc_content_info
+                    .content_enc_alg
+                    .parameters
+                    .as_ref()
+                    .ok_or_else(|| {
+                        malformed(&display, &"missing encryption parameters".to_string())
+                    })?
+                    .to_der()
+                    .map_err(|e| malformed(&display, &e))?;
+                let params = pkcs8::pkcs5::pbes2::Parameters::from_der(&enc_params)
+                    .map_err(|e| malformed(&display, &e))?;
+                let scheme = pkcs5::EncryptionScheme::from(params.clone());
+                let mut ciphertext = enc_data
+                    .enc_content_info
+                    .encrypted_content
+                    .as_ref()
+                    .ok_or_else(|| malformed(&display, &"missing encrypted content".to_string()))?
+                    .as_bytes()
+                    .to_vec();
+                scheme
+                    .decrypt_in_place(passphrase.unwrap_or(""), &mut ciphertext)
+                    .map_err(|e| {
+                        ExecutionError::ClientCertError(format!(
+                            "Could not unlock client certificate \"{display}\": bad passphrase or unsupported cipher ({e})."
+                        ))
+                    })?
+                    .to_vec()
+            } else {
+                // Data safe: the content is an OCTET STRING of SafeContents.
+                let os = OctetString::from_der(&content).map_err(|e| malformed(&display, &e))?;
+                os.as_bytes().to_vec()
+            };
+
+            for safe_bag in
+                SafeContents::from_der(&plaintext).map_err(|e| malformed(&display, &e))?
+            {
+                match safe_bag.bag_id {
+                    PKCS_12_CERT_BAG_OID => {
+                        let cs: ContextSpecific<CertBag> =
+                            ContextSpecific::from_der(&safe_bag.bag_value)
+                                .map_err(|e| malformed(&display, &e))?;
+                        cert_ders.push(cs.value.cert_value.as_bytes().to_vec());
+                    }
+                    oid if oid == PKCS_12_PKCS8_KEY_BAG_OID
+                        || oid == pkcs12::PKCS_12_KEY_BAG_OID =>
+                    {
+                        if oid == PKCS_12_PKCS8_KEY_BAG_OID {
+                            // Shrouded: decrypt the EncryptedPrivateKeyInfo.
+                            let cs: ContextSpecific<EncryptedPrivateKeyInfo> =
+                                ContextSpecific::from_der(&safe_bag.bag_value)
+                                    .map_err(|e| malformed(&display, &e))?;
+                            let mut ciphertext = cs.value.encrypted_data.to_vec();
+                            key_der = Some(
+                                cs.value
+                                    .encryption_algorithm
+                                    .decrypt_in_place(passphrase.unwrap_or(""), &mut ciphertext)
+                                    .map_err(|e| {
+                                        ExecutionError::ClientCertError(format!(
+                                            "Could not unlock client certificate \"{display}\": bad passphrase or unsupported cipher ({e})."
+                                        ))
+                                    })?
+                                    .to_vec(),
+                            );
+                        } else {
+                            // Plain PKCS#8 PrivateKeyInfo (pkcs12's own type).
+                            let cs: ContextSpecific<pkcs12::safe_bag::PrivateKeyInfo> =
+                                ContextSpecific::from_der(&safe_bag.bag_value)
+                                    .map_err(|e| malformed(&display, &e))?;
+                            key_der = Some(cs.value.to_der().map_err(|e| malformed(&display, &e))?);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Verify key/cert algorithm consistency (WASM-safe public-key check).
+        let cert_spki_alg = cert_ders.first().and_then(|der| {
+            x509_cert::Certificate::from_der(der)
+                .ok()
+                .map(|c| c.tbs_certificate.subject_public_key_info.algorithm.oid)
+        });
+        let key_alg = key_der
+            .as_ref()
+            .and_then(|der| PrivateKeyInfo::from_der(der).ok().map(|k| k.algorithm.oid));
+
+        if let (Some(cert_alg), Some(key_alg)) = (cert_spki_alg, key_alg) {
+            if cert_alg != key_alg {
+                return Err(ExecutionError::ClientCertError(format!(
+                    "Private key does not match certificate in \"{display}\"."
+                )));
+            }
+        }
+
+        let cert_chain = cert_ders
+            .iter()
+            .map(|der| pem::encode(&pem::Pem::new("CERTIFICATE", der.clone())))
+            .collect::<Vec<String>>();
+        let private_key = key_der
+            .map(|der| pem::encode(&pem::Pem::new("PRIVATE KEY", der)))
+            .ok_or_else(|| {
+                ExecutionError::ClientCertError(format!(
+                    "PKCS#12 bundle \"{display}\" contains no private key."
+                ))
+            })?;
+
+        if cert_chain.is_empty() {
+            return Err(ExecutionError::ClientCertError(format!(
+                "PKCS#12 bundle \"{display}\" contains no certificates."
+            )));
+        }
+
+        Ok(ClientIdentity {
+            cert_chain,
+            private_key,
+        })
+    }
+
+    /// Load a combined PEM file carrying certificate(s) and a private key.
+    fn load_pem(
+        path: &PathBuf,
+        _passphrase: Option<&str>,
+    ) -> Result<ClientIdentity, ExecutionError> {
+        let display = path.display();
+
+        let bytes = std::fs::read(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ExecutionError::ClientCertError(format!(
+                    "Could not load client certificate \"{display}\": file not found."
+                ))
+            } else {
+                ExecutionError::ClientCertError(format!(
+                    "Could not load client certificate \"{display}\": {e}."
+                ))
+            }
+        })?;
+
+        let pems = pem::parse_many(&bytes).map_err(|e| malformed(&display, &e))?;
+
+        let mut cert_ders: Vec<Vec<u8>> = Vec::new();
+        let mut key_der: Option<Vec<u8>> = None;
+
+        for item in pems {
+            if item.tag() == "CERTIFICATE" {
+                cert_ders.push(item.contents().to_vec());
+            } else if item.tag().ends_with("PRIVATE KEY") && key_der.is_none() {
+                key_der = Some(item.contents().to_vec());
+            }
+        }
+
+        if cert_ders.is_empty() {
+            return Err(ExecutionError::ClientCertError(format!(
+                "Could not load client certificate \"{display}\": malformed identity (no certificate)."
+            )));
+        }
+        let key_der = key_der.ok_or_else(|| {
+            ExecutionError::ClientCertError(format!(
+                "Could not load client certificate \"{display}\": contains no private key."
+            ))
+        })?;
+
+        Self::verify_key_cert_match(&display.to_string(), &cert_ders, &key_der)?;
+
+        Ok(ClientIdentity {
+            cert_chain: cert_ders
+                .iter()
+                .map(|der| pem::encode(&pem::Pem::new("CERTIFICATE", der.clone())))
+                .collect(),
+            private_key: pem::encode(&pem::Pem::new("PRIVATE KEY", key_der)),
+        })
+    }
+
+    /// Verify the certificate's `SubjectPublicKeyInfo` algorithm matches the
+    /// private key's algorithm (modulus-level matching is intentionally out of
+    /// scope for the WASM build — see the [`ClientIdentity`] docs).
+    fn verify_key_cert_match(
+        display: &str,
+        cert_ders: &[Vec<u8>],
+        key_der: &[u8],
+    ) -> Result<(), ExecutionError> {
+        let cert_alg = cert_ders.first().and_then(|der| {
+            x509_cert::Certificate::from_der(der)
+                .ok()
+                .map(|c| c.tbs_certificate.subject_public_key_info.algorithm.oid)
+        });
+        let key_alg = pkcs8::PrivateKeyInfo::from_der(key_der)
+            .ok()
+            .map(|k| k.algorithm.oid);
+
+        if let (Some(cert_alg), Some(key_alg)) = (cert_alg, key_alg) {
+            if cert_alg != key_alg {
+                return Err(ExecutionError::ClientCertError(format!(
+                    "Private key does not match certificate in \"{display}\"."
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build a `malformed identity` [`ExecutionError`] for the given path.
+fn malformed(display: &dyn std::fmt::Display, detail: &dyn std::fmt::Display) -> ExecutionError {
+    ExecutionError::ClientCertError(format!(
+        "Could not load client certificate \"{display}\": malformed identity ({detail})."
+    ))
 }
 
 impl crate::auth::provider::AuthProvider for ClientCertAuthProvider {
@@ -65,10 +402,12 @@ impl crate::auth::provider::AuthProvider for ClientCertAuthProvider {
 
     fn prepare(
         &self,
-        request: &mut crate::http::client::NativeHttpRequest,
+        request: &mut NativeHttpRequest,
     ) -> Result<crate::auth::provider::AuthPreparation, ExecutionError> {
+        // Fail fast: a misconfigured identity blocks dispatch.
+        let identity = self.load()?;
         // Dormant seam: nothing to attach until the host exposes a TLS API.
-        let _ = request.tls_client_identity;
+        request.tls_client_identity = Some(identity);
         Ok(crate::auth::provider::AuthPreparation::Ready)
     }
 }
@@ -76,17 +415,140 @@ impl crate::auth::provider::AuthProvider for ClientCertAuthProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::provider::AuthProvider;
 
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/certs")
+            .join(name)
+    }
+
+    fn provider_for(fixture_name: &str, cert_pass: Option<&str>) -> ClientCertAuthProvider {
+        ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture(fixture_name)),
+            passphrase: cert_pass.map(|p| p.to_string()),
+            loaded: RefCell::new(None),
+        }
+    }
+
+    /// A password-protected PKCS#12 bundle loads with the right passphrase.
     #[test]
-    fn identity_is_validated() {
-        // T016: load + failure tests land here.
-        assert!(ClientCertAuthProvider::from_config(
-            &crate::auth::config::AuthConfig::ClientCert {
-                path: Some("x.pfx".to_string()),
-                cert_pass: None,
-            }
-        )
-        .load()
-        .is_err());
+    fn loads_password_protected_pfx() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture("client.pfx")),
+            passphrase: Some("sekret".to_string()),
+            loaded: RefCell::new(None),
+        };
+        let identity = provider.load().expect("identity should load");
+        assert!(!identity.cert_chain.is_empty());
+        assert!(identity.cert_chain[0].starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(identity
+            .private_key
+            .starts_with("-----BEGIN PRIVATE KEY-----"));
+    }
+
+    /// An empty passphrase PKCS#12 bundle loads without a passphrase.
+    #[test]
+    fn loads_unprotected_pfx() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture("client-unprotected.pfx")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let identity = provider.load().expect("unprotected pfx loads");
+        assert!(!identity.cert_chain.is_empty());
+        assert!(identity.private_key.contains("PRIVATE KEY"));
+    }
+
+    /// A wrong passphrase must be reported as such, not as malformed.
+    #[test]
+    fn wrong_passphrase_is_reported_clearly() {
+        let provider = provider_for("client.pfx", Some("wrong-pass"));
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m)
+                if m.contains("bad passphrase or unsupported cipher")
+        ));
+    }
+
+    /// A missing file fails fast with the contract string.
+    #[test]
+    fn missing_file_fails_fast() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(PathBuf::from(
+                "tests/fixtures/certs/does-not-exist.pfx",
+            )),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(
+            matches!(err, ExecutionError::ClientCertError(ref m) if m.contains("file not found"))
+        );
+    }
+
+    /// A combined PEM certificate+key file loads.
+    #[test]
+    fn loads_combined_pem() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(fixture("client-combined.pem")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let identity = provider.load().expect("combined pem loads");
+        assert_eq!(identity.cert_chain.len(), 1);
+        assert!(identity.private_key.contains("PRIVATE KEY"));
+    }
+
+    /// A certificate-only PEM file reports the missing private key.
+    #[test]
+    fn cert_without_key_reports_missing_private_key() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(fixture("client-cert-only.pem")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(
+            matches!(err, ExecutionError::ClientCertError(ref m) if m.contains("no private key"))
+        );
+    }
+
+    /// A mismatched certificate/key pair (EC cert + RSA key) is rejected.
+    #[test]
+    fn mismatched_identity_is_rejected() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(fixture("client-mismatched.pem")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(
+            matches!(err, ExecutionError::ClientCertError(ref m) if m.contains("does not match"))
+        );
+    }
+
+    /// `prepare` loads lazily and attaches the identity to the dormant seam.
+    #[test]
+    fn prepare_attaches_identity_to_seam() {
+        let mut request = crate::http::client::NativeHttpRequest {
+            method: zed_extension_api::http_client::HttpMethod::Get,
+            url: "https://example.com".to_string(),
+            headers: Vec::new(),
+            body: None,
+            follow_redirects: true,
+            tls_client_identity: None,
+        };
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture("client-unprotected.pfx")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let prep = provider
+            .prepare(&mut request)
+            .expect("prepare should succeed");
+        assert_eq!(crate::auth::provider::AuthPreparation::Ready, prep);
+        assert!(request.tls_client_identity.is_some());
     }
 }
