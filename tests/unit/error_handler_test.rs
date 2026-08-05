@@ -303,6 +303,23 @@ fn test_advanced_auth_error_variants_matches() {
     ));
 }
 
+/// Test classify() mutual-TLS branch (T009) via the re-exported classify
+#[test]
+fn test_classify_mutual_tls_server_identity() {
+    use zed_rest_client::classify;
+    match classify("tls handshake failure: no certificates sent") {
+        ExecutionError::NetworkError(msg) if msg == "client certificate required by server" => {}
+        other => panic!(
+            "expected client-cert-required network error, got {:?}",
+            other
+        ),
+    }
+    match classify("TLS handshake failed due to bad certificate") {
+        ExecutionError::NetworkError(msg) if msg == "TLS verification failed" => {}
+        other => panic!("expected TLS verification error, got {:?}", other),
+    }
+}
+
 /// Test that raw secrets never leak into advanced-auth error messages
 #[test]
 fn test_advanced_auth_errors_never_leak_secrets() {

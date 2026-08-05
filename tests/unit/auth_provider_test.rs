@@ -18,6 +18,7 @@ fn native() -> NativeHttpRequest {
         headers: Vec::new(),
         body: None,
         follow_redirects: true,
+        tls_client_identity: None,
     }
 }
 

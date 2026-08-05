@@ -46,6 +46,7 @@ pub use config::{EngineConfig, ExecutionMode, PanelConfig};
 pub use error_handler::{ExecutionError, RequestParseError};
 pub use executor::{resolve_request, RequestExecution};
 pub use http::client::NativeHttpRequest;
+pub use http::error::classify;
 pub use panel::renderer::{HttpResponseBodyKind, PanelRenderOptions};
 pub use panel::session::ResponsePanelSession;
 

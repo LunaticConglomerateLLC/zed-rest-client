@@ -6,10 +6,12 @@
 //! [`NativeHttpRequest`] between resolution and dispatch, and all output funnels
 //! through [`CredentialRedactor`] so raw secrets never reach logs.
 
+pub mod client_cert;
 pub mod config;
 pub mod provider;
 pub mod redactor;
 
+pub use client_cert::ClientIdentity;
 pub use config::AuthConfig;
 pub use provider::{AuthPreparation, AuthProvider, DirectiveAuthProvider};
 pub use redactor::CredentialRedactor;
