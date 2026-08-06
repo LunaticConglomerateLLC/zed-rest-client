@@ -10,6 +10,7 @@ A Zed extension that provides rich HTTP client support for `.http` and `.rest` f
 - **Response panel** — Color-coded status, headers, timing, and syntax-highlighted body in the terminal panel
 - **Variables & environments** — `{{ name }}` placeholders resolved from environment files, `.env`, process env, dynamic generators, and captured response values
 - **Auth directives** — `@auth basic` / `@auth bearer` / `@auth none` build `Authorization` headers for you
+- **Advanced authentication** — RFC 7616 **Digest** with automatic 401-retry, **mutual TLS client certificates** (`@cert` / `@cert-pass`), **AWS Signature V4** signing (`@aws-sign-v4`), and **Azure AD** client-credentials tokens (`@azure-ad`)
 - **Autocompletion** — HTTP methods, headers, MIME types via `kulala-ls` LSP integration
 - **Formatting** — Format `.http`/`.rest` files on save with `kulala-fmt`
 

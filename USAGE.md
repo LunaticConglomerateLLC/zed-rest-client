@@ -294,6 +294,77 @@ redacted `***` are shown in reports and output.
 > or `.env` files. Add them to `.gitignore` (`environments.json`,
 > `http-client.env.json`, `.env`).
 
+### Advanced Authentication
+
+Four additional authentication schemes are available via `@` directives. All
+credentials resolve through the variables engine first (`{{ ... }}`), and no
+raw secret value is ever echoed — reports and output render redacted `***`.
+
+#### Digest
+
+`@auth digest` intercepts the server's `401` + `WWW-Authenticate: Digest`
+challenge and re-dispatches with an RFC 7616 `Authorization: Digest` header
+(`qop="auth"`, `algorithm="MD5"`). Credentials come from variables:
+
+```http
+@auth digest
+GET https://httpbin.org/digest-auth/{{ username }}/{{ password }} HTTP/1.1
+```
+
+A fresh `cnonce` and a monotonic `nc` counter are generated per challenge.
+Unsupported challenges (e.g. `SHA-256`) block with a clear error instead of
+sending a malformed header.
+
+#### SSL Client Certificates
+
+Mutual TLS identities are declared with `@cert <path>` and an optional
+`@cert-pass <variable>`:
+
+```http
+@cert ./certs/client.pfx
+@cert-pass {{ cert_pass }}
+GET https://api.example.com/secure HTTP/1.1
+```
+
+PKCS#12 (`.pfx`/`.p12`) and PEM certificate+key files are loaded and validated
+up front (wrong passphrase, missing private key, or a key that does not match
+the certificate fail fast). The identity is carried on a dormant engine seam
+until the host HTTP API exposes client-TLS configuration.
+
+#### AWS Signature V4
+
+`@aws-sign-v4 <region> <service> [profile]` signs the request per AWS SigV4
+(`s3`, `execute-api`, `dynamodb`):
+
+```http
+@aws-sign-v4 us-east-1 s3 my-profile
+PUT https://my-bucket.s3.amazonaws.com/key.txt HTTP/1.1
+
+hello from zed-rest-client
+```
+
+Credentials resolve **inline** (`aws-access-key-id`/`aws-secret-access-key`/
+`aws-session-token` header values), then `AWS_*` process environment, then
+`~/.aws/credentials` (honoring `AWS_PROFILE`). `x-amz-date`,
+`Authorization`, `x-amz-content-sha256` (s3), and `x-amz-security-token`
+(when a session token is present) are emitted.
+
+#### Azure AD Client Credentials
+
+`@azure-ad <tenant> <client_id> <client_secret> [scope]` exchanges the
+credentials at `login.microsoftonline.com/{tenant}/oauth2/v2.0/token` and
+injects `Authorization: Bearer <access_token>`:
+
+```http
+@azure-ad {{ tenant }} {{ client_id }} {{ client_secret }}
+GET https://graph.microsoft.com/v1.0/me HTTP/1.1
+```
+
+Tokens are cached in memory for the extension session keyed by
+`(tenant, client_id)` and refreshed on expiry (conservative 300s default).
+Failed token requests surface the server's `error_description` — never the
+`client_secret`.
+
 ## Keyboard Shortcuts
 
 No default keyboard shortcuts are set. Bind them in your `keymap.json`:
