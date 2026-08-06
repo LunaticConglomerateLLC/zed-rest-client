@@ -195,6 +195,24 @@ fn digest_challenge(headers: &HashMap<String, String>) -> Option<String> {
     }
 }
 
+/// Strip any existing `Authorization` header and set the fresh digest value.
+fn replace_authorization(native_request: &mut NativeHttpRequest, value: &str) {
+    native_request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    native_request
+        .headers
+        .push(("Authorization".to_string(), value.to_string()));
+}
+
+/// Whether a `Digest` challenge carries `stale=true` (case-insensitive value,
+/// per RFC 7616 §2.4 / §3.3).
+fn digest_is_stale(challenge: &str) -> bool {
+    crate::auth::digest::challenge_param(challenge, "stale")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Map the first failed resolution entry to a blocking [`ExecutionError`].
 ///
 /// Dynamic failures surface as `InvalidDynamicArgs`; circular references as
@@ -480,12 +498,7 @@ impl RequestExecution {
         };
 
         // Re-prepare: strip any stale Authorization, then re-dispatch once.
-        native_request
-            .headers
-            .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-        native_request
-            .headers
-            .push(("Authorization".to_string(), header_value));
+        replace_authorization(native_request, &header_value);
 
         let second = execute_native_limited(
             native_request.clone(),
@@ -494,7 +507,36 @@ impl RequestExecution {
             body_limit,
         )?;
 
-        if digest_challenge(&second.headers).is_some() {
+        // A residual `WWW-Authenticate: Digest` may carry `stale=true` on the
+        // SAME nonce (RFC 7616 §3.3): the server wants a re-request with a
+        // fresh cnonce and the next `nc` value (contracts/digest.md + data-model
+        // "Digest nc lifecycle"). Re-challenge exactly once; a *new* nonce is
+        // still handled — the provider resets its counter — but a second
+        // residual challenge means authentication genuinely failed.
+        if let Some(second_challenge) = digest_challenge(&second.headers) {
+            if digest_is_stale(&second_challenge) {
+                let header_value = match provider.handle_challenge(&second_challenge, method, uri) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => return Ok(second),
+                    Err(e) => return Err(e),
+                };
+                replace_authorization(native_request, &header_value);
+
+                let third = execute_native_limited(
+                    native_request.clone(),
+                    execution_time_ms,
+                    request_id.to_string(),
+                    body_limit,
+                )?;
+
+                if digest_challenge(&third.headers).is_some() {
+                    return Err(ExecutionError::DigestAuthFailed(
+                        "Digest authentication failed after retry: server re-issued a stale nonce challenge."
+                            .to_string(),
+                    ));
+                }
+                return Ok(third);
+            }
             return Err(ExecutionError::DigestAuthFailed(
                 "Digest authentication failed after retry: server re-issued a challenge."
                     .to_string(),
@@ -800,6 +842,72 @@ mod tests {
             crate::auth::AuthProvider::prepare(&provider, &mut native),
             Ok(crate::auth::AuthPreparation::ChallengeAwaited)
         ));
+    }
+
+    #[test]
+    fn replace_authorization_replaces_case_insensitively() {
+        let mut native = NativeHttpRequest {
+            method: zed_extension_api::http_client::HttpMethod::Get,
+            url: "https://example.com/".to_string(),
+            headers: vec![
+                ("Authorization".to_string(), "Bearer old".to_string()),
+                ("content-type".to_string(), "text/plain".to_string()),
+            ],
+            body: None,
+            follow_redirects: true,
+            tls_client_identity: None,
+        };
+        replace_authorization(&mut native, "Digest nc=00000001");
+        assert_eq!(native.headers.len(), 2);
+        assert_eq!(
+            native
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1,
+            "Digest nc=00000001"
+        );
+    }
+
+    #[test]
+    fn digest_is_stale_detects_true_and_ignores_others() {
+        assert!(digest_is_stale(
+            "Digest realm=\"t\", nonce=\"n\", stale=true, qop=\"auth\""
+        ));
+        assert!(digest_is_stale("stale=TRUE"));
+        assert!(!digest_is_stale(
+            "Digest realm=\"t\", nonce=\"n\", stale=false"
+        ));
+        assert!(!digest_is_stale("Digest realm=\"t\", nonce=\"n\""));
+        assert!(!digest_is_stale("not a digest challenge"));
+    }
+
+    #[test]
+    fn digest_provider_exposes_current_nonce_and_nc() {
+        let mut provider = crate::auth::DigestAuthProvider::new("a".to_string(), "b".to_string());
+        assert_eq!(provider.current_nonce(), None);
+        assert_eq!(provider.current_nc(), 0);
+        provider
+            .handle_challenge_with_cnonce(
+                "Digest realm=\"t\", qop=\"auth\", nonce=\"n1\"",
+                "GET",
+                "/",
+                "c1",
+            )
+            .expect("challenge handled");
+        assert_eq!(provider.current_nonce(), Some("n1"));
+        assert_eq!(provider.current_nc(), 1);
+        provider
+            .handle_challenge_with_cnonce(
+                "Digest realm=\"t\", qop=\"auth\", nonce=\"n1\", stale=true",
+                "GET",
+                "/",
+                "c2",
+            )
+            .expect("stale re-challenge handled");
+        assert_eq!(provider.current_nonce(), Some("n1"));
+        assert_eq!(provider.current_nc(), 2, "same nonce keeps counting");
     }
 
     #[test]

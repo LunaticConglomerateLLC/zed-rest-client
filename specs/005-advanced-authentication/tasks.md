@@ -240,3 +240,12 @@ With multiple developers:
 - Commit after each task or logical group using Conventional Commits (all on `005-advanced-authentication`)
 - Stop at any checkpoint to validate the story independently
 - Avoid: vague tasks, same-file conflicts, cross-story dependencies that break independence (the only shared files across stories are the Phase 2 foundational files and `src/auth/provider.rs` wiring tasks, which are sequenced per story)
+
+---
+
+## Phase 8: Convergence
+
+**Purpose**: Close the convergence findings (F1–F2) surfaced by `/speckit.converge` after the Phase 1–7 implement pass.
+
+- [x] T036 Handle `stale=true` Digest re-challenge in `src/executor.rs` `digest_handshake` per `contracts/digest.md` stale rule + `data-model.md` "Digest nc lifecycle": after the first authenticated re-dispatch, if a residual `WWW-Authenticate: Digest` challenge with the SAME `nonce` and `stale=true` is present, call `provider.handle_challenge` once more (fresh `cnonce`, `nc=00000002`) and re-dispatch (≤1 retry); only if it still challenges/malformed return `DigestAuthFailed`. Use `DigestAuthProvider::current_nonce()`/state so a genuinely new nonce is a fresh `nc=00000001` (partial)
+- [x] T037 Route response-header rendering through `CredentialRedactor` on the panel output path per `plan.md` `src/response_formatter.rs` ENHANCED "redacted auth events" + `SC-006`: apply `CredentialRedactor::redact_header` in `src/panel/renderer.rs` `render_headers` (and the public `format_header_row`/`render` paths) so a server that echoes `Authorization`/`X-Amz-Security-Token`/etc. never prints raw credentials in the response panel; add a regression test asserting an echoed sensitive header renders "***" (partial)

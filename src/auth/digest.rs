@@ -63,6 +63,13 @@ impl DigestAuthProvider {
         self.state.current_nonce.as_deref()
     }
 
+    /// The current `nc` counter for the active nonce (data-model "Digest nc
+    /// lifecycle"). Used by the executor's `stale=true` re-challenge so the
+    /// re-issued request carries the next counter value.
+    pub fn current_nc(&self) -> u64 {
+        self.state.nc
+    }
+
     /// Deterministic entry point used by tests and single-flight retries:
     /// `handle_challenge` with an explicitly supplied cnonce.
     pub fn handle_challenge_with_cnonce(
@@ -155,6 +162,17 @@ impl crate::auth::provider::AuthProvider for DigestAuthProvider {
         let value = self.handle_challenge(challenge, method, uri)?;
         Ok(Some(value))
     }
+}
+
+/// Look up a single challenge parameter (RFC 7616 §2.4, e.g. `stale`, `opaque`).
+///
+/// The challenge is normalized the same way as [`parse_challenge`]: a leading
+/// `Digest` scheme token and a quote-free-value tolerant key scan. Malformed
+/// challenges yield `None`, mirroring how the provider treats unparseable text.
+pub fn challenge_param(challenge: &str, key: &str) -> Option<String> {
+    parse_challenge(challenge)
+        .ok()
+        .and_then(|params| params.get(key).cloned())
 }
 
 /// Parse `WWW-Authenticate: Digest ...` params into `(key, value)` pairs,

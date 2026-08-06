@@ -6,8 +6,16 @@
 
 use std::collections::HashMap;
 
+use crate::auth::redactor::CredentialRedactor;
 use crate::panel::assets::{painted, BLUE, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW};
 use crate::HttpResponse;
+
+/// Redaction applied to header values before any panel rendering (SC-006 /
+/// FR-012): a server echoing `Authorization`, `X-Amz-*`, or any secret-bearing
+/// header never prints raw credentials in the panel.
+fn redact_header_value(name: &str, value: &str) -> String {
+    CredentialRedactor.redact_header(name, value)
+}
 
 /// Classification of a response body for rendering and saving.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,20 +77,25 @@ pub fn format_status_line(response: &HttpResponse, show_timing: bool) -> String 
     }
 }
 
-/// Render header rows as `name: value`.
+/// Render header rows as `name: value`, redacting sensitive values (SC-006).
 fn render_headers(headers: &HashMap<String, String>) -> String {
     let mut rows: Vec<(&String, &String)> = headers.iter().collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
     rows.iter()
-        .map(|(k, v)| format!("{}: {}", painted(CYAN, k), v))
+        .map(|(k, v)| format!("{}: {}", painted(CYAN, k), redact_header_value(k, v)))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Render a single header line (thin wrapper for reuse; public for tests).
+/// Render a single header line (thin wrapper for reuse; public for tests),
+/// redacting sensitive values (SC-006).
 #[allow(dead_code)]
 pub fn format_header_row(name: &str, value: &str) -> String {
-    format!("{}: {}", painted(CYAN, name), value)
+    format!(
+        "{}: {}",
+        painted(CYAN, name),
+        redact_header_value(name, value)
+    )
 }
 
 /// Escape the raw body into a safe plain-text representation, capped to a
@@ -342,6 +355,68 @@ mod tests {
     fn status_line_has_timing() {
         let r = sample_response(200, "");
         assert!(format_status_line(&r, true).contains("123ms"));
+    }
+
+    #[test]
+    fn render_redacts_sensitive_header_values() {
+        let mut h = HashMap::new();
+        h.insert("content-type".to_string(), "application/json".to_string());
+        h.insert(
+            "Authorization".to_string(),
+            "Basic username:password".to_string(),
+        );
+        h.insert(
+            "X-Amz-Security-Token".to_string(),
+            "some-session-token".to_string(),
+        );
+        let rendered = render_headers(&h);
+        assert!(rendered.contains(": application/json"));
+        assert!(
+            !rendered.contains("username:password"),
+            "raw credential leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("some-session-token"),
+            "session token leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains(": ***"),
+            "redacted row for sensitive header missing: {rendered}"
+        );
+        assert!(
+            !rendered.contains("username:password"),
+            "credential value leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("some-session-token"),
+            "session token leaked: {rendered}"
+        );
+    }
+
+    #[test]
+    fn format_header_row_redacts_sensitive_values() {
+        assert_eq!(
+            format_header_row("Authorization", "Bearer s3cret-token"),
+            "\u{1b}[36mAuthorization\u{1b}[0m: ***"
+        );
+        assert_eq!(
+            format_header_row("content-type", "text/plain"),
+            "\u{1b}[36mcontent-type\u{1b}[0m: text/plain"
+        );
+    }
+
+    #[test]
+    fn render_redacts_echoed_sensitive_headers() {
+        let mut h = HashMap::new();
+        h.insert("X-Api-Key".to_string(), "sekrit-abc123".to_string());
+        let mut r = sample_response(200, "");
+        r.headers = h;
+        let out = render(&r, &PanelRenderOptions::default());
+        assert!(
+            !out.contains("sekrit-abc123"),
+            "raw api key leaked through render(): {out}"
+        );
+        assert!(out.contains(": ***"), "expected a redacted row in: {out}");
     }
 
     #[test]
