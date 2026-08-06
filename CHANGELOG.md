@@ -2,6 +2,17 @@
 
 All notable changes to the zed-rest-client Zed extension.
 
+## [1.1.0](https://github.com/LunaticConglomerateLLC/zed-rest-client/compare/v1.0.0...v1.1.0) (2026-08-06)
+
+
+### Features
+
+* add multi-request parsing, autocompletion, and formatting ([6c68c7c](https://github.com/LunaticConglomerateLLC/zed-rest-client/commit/6c68c7c96c9b9f44202e2b8b1a79162298ecfe88))
+* Add new scripts and templates for feature development workflow ([388381f](https://github.com/LunaticConglomerateLLC/zed-rest-client/commit/388381fb93d1099fbc84a71ac389402b92de97aa))
+* add variables system and core authentication (Basic/Bearer) ([#2](https://github.com/LunaticConglomerateLLC/zed-rest-client/issues/2)) ([a362bd5](https://github.com/LunaticConglomerateLLC/zed-rest-client/commit/a362bd565662376b94cdd1a50316e0fe70bc9af7))
+* **auth:** advanced authentication — Digest, client certs, AWS SigV4, Azure AD ([#3](https://github.com/LunaticConglomerateLLC/zed-rest-client/issues/3)) ([09aa580](https://github.com/LunaticConglomerateLLC/zed-rest-client/commit/09aa5800a8d35481a9b572c9cec86432f9dccedc))
+* implement native HTTP engine and dedicated response viewer ([8c50801](https://github.com/LunaticConglomerateLLC/zed-rest-client/commit/8c50801eaf26ee48ae7bcb2522e51a6d5a1b67c6))
+
 ## 0.5.0 — 2026-08-06
 
 ### Added
