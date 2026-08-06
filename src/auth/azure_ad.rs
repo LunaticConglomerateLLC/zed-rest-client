@@ -393,6 +393,128 @@ mod tests {
     }
 
     #[test]
+    fn cache_is_empty_and_len_report_entries() {
+        let cache = cache();
+        {
+            let guard = cache.lock().unwrap();
+            assert!(guard.is_empty());
+            assert_eq!(guard.len(), 0);
+        }
+        let mut p = stub(transport_ok);
+        p.cache = cache.clone();
+        p.token().unwrap();
+        {
+            let guard = cache.lock().unwrap();
+            assert!(!guard.is_empty());
+            assert_eq!(guard.len(), 1);
+        }
+    }
+
+    #[test]
+    fn cache_get_filters_expired_entries() {
+        let mut cache = AzureTokenCache::new();
+        cache.insert(
+            "t",
+            "c",
+            AzureToken {
+                access_token: "tok".to_string(),
+                expires_at: 100,
+            },
+        );
+        assert!(cache.get("t", "c", 50).is_some());
+        assert!(cache.get("t", "c", 100).is_none());
+        assert!(cache.get("t", "c", 200).is_none());
+        cache.insert(
+            "t2",
+            "c2",
+            AzureToken {
+                access_token: "t2".to_string(),
+                expires_at: 1000,
+            },
+        );
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn error_present_without_description_is_unknown_error() {
+        let transport: AzureTokenTransport = |_u, _h, _b| Ok(r#"{"error":"foo"}"#.to_string());
+        let mut p = stub(transport);
+        match p.token() {
+            Err(ExecutionError::TokenFetchError(msg)) => {
+                assert!(msg.contains("unknown error"), "{msg}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_description_is_surfaced_verbatim() {
+        let transport: AzureTokenTransport = |_u, _h, _b| {
+            Ok(
+                r#"{"error":"invalid_grant","error_description":"AADSTS65001: The user or administrator has not consented"}"#
+                    .to_string(),
+            )
+        };
+        let mut p = stub(transport);
+        match p.token() {
+            Err(ExecutionError::TokenFetchError(msg)) => {
+                assert!(msg.contains("request rejected"), "{msg}");
+                assert!(msg.contains("AADSTS65001"), "{msg}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_json_is_reported_as_missing_access_token() {
+        let transport: AzureTokenTransport = |_u, _h, _b| Ok("not json at all".to_string());
+        let mut p = stub(transport);
+        match p.token() {
+            Err(ExecutionError::TokenFetchError(msg)) => {
+                assert!(msg.contains("missing access_token"), "{msg}");
+                assert!(msg.contains("invalid JSON"), "{msg}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Module-static capture for the capture transport (fn pointer can't close
+    /// over locals).
+    static CAPTURE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+    fn capture_transport(_u: &str, _h: &[(String, String)], b: &str) -> Result<String, String> {
+        match CAPTURE.lock() {
+            Ok(mut guard) => *guard = Some((_u.to_string(), b.to_string())),
+            Err(poisoned) => *poisoned.into_inner() = Some((_u.to_string(), b.to_string())),
+        }
+        Ok(r#"{"access_token":"at"}"#.to_string())
+    }
+
+    #[test]
+    fn request_body_uses_form_urlencoding() {
+        let mut p = stub(capture_transport);
+        p.scope = Some("a b&c=d".to_string());
+        let _token = p.token().unwrap();
+        let (url, body) = CAPTURE.lock().unwrap().clone().expect("captured");
+        assert!(url.ends_with("/contoso.onmicrosoft.com/oauth2/v2.0/token"));
+        assert!(
+            body.starts_with("grant_type=client_credentials&client_id=client-123"),
+            "{body}"
+        );
+        assert!(body.contains("scope=a+b"), "{body}");
+        assert!(body.contains("%26"), "{body}");
+        assert!(body.contains("%3D"), "{body}");
+    }
+
+    #[test]
+    fn form_urlencode_encodes_reserved_chars() {
+        assert_eq!(form_urlencode("abcDEF-._~012"), "abcDEF-._~012");
+        assert_eq!(form_urlencode("a b"), "a+b");
+        assert_eq!(form_urlencode("a&b=c"), "a%26b%3Dc");
+        assert_eq!(form_urlencode("café"), "caf%C3%A9");
+    }
+
+    #[test]
     fn token_fetch_errors_never_contain_client_secret() {
         for transport in [
             transport_ok,

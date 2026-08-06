@@ -522,3 +522,295 @@ impl RequestExecution {
         matches!(self.status, ExecutionStatus::Failed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::config::AuthConfig;
+    use crate::variables::auth::AuthDirective;
+    use crate::variables::resolver::{ResolutionEntry, ResolutionReport};
+
+    fn exec_with_auth_config(config: AuthConfig) -> RequestExecution {
+        let request = HttpRequest::builder()
+            .method(crate::HttpMethod::GET)
+            .url("https://example.com/".to_string())
+            .auth_config(Some(config))
+            .build();
+        RequestExecution::new(request)
+    }
+
+    #[test]
+    fn method_str_maps_every_http_method() {
+        use zed_extension_api::http_client::HttpMethod as M;
+        assert_eq!(method_str(&M::Get), "GET");
+        assert_eq!(method_str(&M::Head), "HEAD");
+        assert_eq!(method_str(&M::Post), "POST");
+        assert_eq!(method_str(&M::Put), "PUT");
+        assert_eq!(method_str(&M::Delete), "DELETE");
+        assert_eq!(method_str(&M::Options), "OPTIONS");
+        assert_eq!(method_str(&M::Patch), "PATCH");
+    }
+
+    #[test]
+    fn request_uri_extracts_path_keeps_query_and_defaults_to_slash() {
+        assert_eq!(
+            request_uri("https://example.com/dir/index.html"),
+            "/dir/index.html"
+        );
+        assert_eq!(
+            request_uri("https://example.com/dir/page?q=1&r=2"),
+            "/dir/page?q=1&r=2"
+        );
+        assert_eq!(request_uri("https://example.com"), "/");
+        assert_eq!(request_uri("example.com/noscheme"), "/noscheme");
+    }
+
+    #[test]
+    fn digest_challenge_extracts_value_only_for_digest_scheme() {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "WWW-Authenticate".to_string(),
+            "Digest realm=\"x\", nonce=\"n\"".to_string(),
+        );
+        assert_eq!(
+            digest_challenge(&headers).as_deref(),
+            Some("realm=\"x\", nonce=\"n\"")
+        );
+        headers.insert(
+            "WWW-Authenticate".to_string(),
+            "Basic realm=\"x\"".to_string(),
+        );
+        assert_eq!(digest_challenge(&headers), None);
+        headers.clear();
+        headers.insert("Content-Type".to_string(), "text/plain".to_string());
+        assert_eq!(digest_challenge(&headers), None);
+    }
+
+    #[test]
+    fn inline_aws_credentials_reads_resolved_headers() {
+        let mut request = HttpRequest::builder()
+            .method(crate::HttpMethod::GET)
+            .url("https://example.com/".to_string())
+            .build();
+        let mut headers = HashMap::new();
+        headers.insert("aws-access-key-id".to_string(), "AKIDEXAMPLE".to_string());
+        headers.insert(
+            "aws-secret-access-key".to_string(),
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+        );
+        headers.insert("aws-session-token".to_string(), "session-tok".to_string());
+        request.headers = headers;
+        let creds = inline_aws_credentials(&request).expect("inline creds present");
+        assert_eq!(creds.access_key_id, "AKIDEXAMPLE");
+        assert_eq!(
+            creds.secret_access_key,
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+        );
+        assert_eq!(creds.session_token.as_deref(), Some("session-tok"));
+    }
+
+    #[test]
+    fn inline_aws_credentials_none_when_partial_or_empty() {
+        let mut request = HttpRequest::builder()
+            .method(crate::HttpMethod::GET)
+            .url("https://example.com/".to_string())
+            .build();
+        assert_eq!(inline_aws_credentials(&request), None);
+        let mut headers = HashMap::new();
+        headers.insert("aws-access-key-id".to_string(), "AKIDEXAMPLE".to_string());
+        request.headers = headers.clone();
+        assert_eq!(inline_aws_credentials(&request), None);
+        request.headers = headers.clone();
+        let entry = request
+            .headers
+            .get_mut("aws-access-key-id")
+            .expect("key present");
+        *entry = String::new();
+        assert_eq!(inline_aws_credentials(&request), None);
+    }
+
+    #[test]
+    fn home_dir_prefers_home_over_userprofile() {
+        let previous_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", "/tmp/fake-home");
+        std::env::set_var("USERPROFILE", "/tmp/fake-userprofile");
+        assert_eq!(home_dir().as_deref(), Some("/tmp/fake-home"));
+        if let Some(previous) = previous_home {
+            std::env::set_var("HOME", previous);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        std::env::remove_var("USERPROFILE");
+    }
+
+    #[test]
+    fn blocking_error_maps_dynamic_and_circular_and_undefined() {
+        let dynamic_report = ResolutionReport {
+            entries: vec![ResolutionEntry::new_failed(
+                "t".to_string(),
+                VariableKind::Dynamic,
+                Some("bad args".to_string()),
+            )],
+            failed: true,
+        };
+        assert!(matches!(
+            blocking_error(&dynamic_report),
+            Some(ExecutionError::InvalidDynamicArgs(_))
+        ));
+
+        let circular_report = ResolutionReport {
+            entries: vec![ResolutionEntry::new_failed(
+                "a".to_string(),
+                VariableKind::Environment,
+                Some("Circular variable reference...".to_string()),
+            )],
+            failed: true,
+        };
+        assert!(matches!(
+            blocking_error(&circular_report),
+            Some(ExecutionError::VariableCycle(name)) if name == "a"
+        ));
+
+        let undefined_report = ResolutionReport {
+            entries: vec![ResolutionEntry::new_failed(
+                "missing".to_string(),
+                VariableKind::Environment,
+                Some("undefined".to_string()),
+            )],
+            failed: true,
+        };
+        assert!(matches!(
+            blocking_error(&undefined_report),
+            Some(ExecutionError::UndefinedVariable(name)) if name == "missing"
+        ));
+
+        assert_eq!(
+            blocking_error(&ResolutionReport {
+                entries: vec![],
+                failed: false
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn build_auth_provider_rejects_cert_pass_without_cert() {
+        let exec = exec_with_auth_config(AuthConfig::ClientCert {
+            path: None,
+            cert_pass: Some("sekret".to_string()),
+        });
+        match exec.build_auth_provider() {
+            Err(ExecutionError::InvalidAuthDirective(msg)) => {
+                assert!(
+                    msg.contains("@cert-pass requires an @cert directive"),
+                    "{msg}"
+                )
+            }
+            other => panic!("expected InvalidAuthDirective, got {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn build_auth_provider_builds_digest_provider() {
+        let exec = exec_with_auth_config(AuthConfig::Digest {
+            username: "a".to_string(),
+            password: "b".to_string(),
+        });
+        let provider = exec.build_auth_provider().expect("provider builds");
+        assert_eq!(
+            provider
+                .as_ref()
+                .map(|p| p.scheme_name().to_string())
+                .as_deref(),
+            Some("digest")
+        );
+    }
+
+    #[test]
+    fn build_auth_provider_builds_aws_provider_from_inline_creds() {
+        let mut request = HttpRequest::builder()
+            .method(crate::HttpMethod::GET)
+            .url("https://example.com/".to_string())
+            .auth_config(Some(AuthConfig::AwsSigV4 {
+                region: "us-east-1".to_string(),
+                service: "s3".to_string(),
+                profile: None,
+            }))
+            .build();
+        let mut headers = HashMap::new();
+        headers.insert("aws-access-key-id".to_string(), "AKIDEXAMPLE".to_string());
+        headers.insert(
+            "aws-secret-access-key".to_string(),
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+        );
+        request.headers = headers;
+        let exec = RequestExecution::new(request);
+        let provider = exec
+            .build_auth_provider()
+            .expect("inline credentials win the chain — no fs read");
+        assert_eq!(
+            provider
+                .as_ref()
+                .map(|p| p.scheme_name().to_string())
+                .as_deref(),
+            Some("aws-sign-v4")
+        );
+    }
+
+    #[test]
+    fn build_auth_provider_builds_azure_provider_with_fresh_cache() {
+        let exec = exec_with_auth_config(AuthConfig::AzureAd {
+            tenant: "contoso.onmicrosoft.com".to_string(),
+            client_id: "cid".to_string(),
+            client_secret: "cs".to_string(),
+            scope: None,
+        });
+        let provider = exec.build_auth_provider().expect("provider builds");
+        assert_eq!(
+            provider
+                .as_ref()
+                .map(|p| p.scheme_name().to_string())
+                .as_deref(),
+            Some("azure-ad")
+        );
+    }
+
+    #[test]
+    fn build_auth_provider_none_without_config() {
+        let exec = RequestExecution::new(
+            HttpRequest::builder()
+                .method(crate::HttpMethod::GET)
+                .url("https://example.com/".to_string())
+                .build(),
+        );
+        assert!(exec.build_auth_provider().unwrap().is_none());
+    }
+
+    #[test]
+    fn digest_directive_prepare_returns_challenge_awaited() {
+        let provider = crate::auth::DigestAuthProvider::new("a".to_string(), "b".to_string());
+        let mut native = NativeHttpRequest::try_from(
+            &HttpRequest::builder()
+                .method(crate::HttpMethod::GET)
+                .url("https://example.com/".to_string())
+                .build(),
+        )
+        .expect("converts");
+        assert!(matches!(
+            crate::auth::AuthProvider::prepare(&provider, &mut native),
+            Ok(crate::auth::AuthPreparation::ChallengeAwaited)
+        ));
+    }
+
+    #[test]
+    fn directive_provider_handle_challenge_defaults_to_none() {
+        let mut provider =
+            crate::auth::DirectiveAuthProvider::from_directive(AuthDirective::Bearer {
+                token: "t".to_string(),
+            });
+        assert_eq!(
+            crate::auth::AuthProvider::handle_challenge(&mut provider, "anything", "GET", "/"),
+            Ok(None)
+        );
+    }
+}

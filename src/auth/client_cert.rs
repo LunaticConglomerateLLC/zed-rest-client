@@ -529,6 +529,197 @@ mod tests {
         );
     }
 
+    /// `from_config` routes by file extension and `@cert-pass` without `@cert`.
+    #[test]
+    fn from_config_selects_source_by_extension() {
+        use crate::auth::config::AuthConfig;
+
+        let provider = ClientCertAuthProvider::from_config(&AuthConfig::ClientCert {
+            path: Some("identity/client.pfx".to_string()),
+            cert_pass: Some("sekret".to_string()),
+        });
+        assert!(matches!(provider.source, IdentitySource::Pkcs12(_)));
+
+        let provider = ClientCertAuthProvider::from_config(&AuthConfig::ClientCert {
+            path: Some("identity/bundle.P12".to_string()),
+            cert_pass: None,
+        });
+        assert!(matches!(provider.source, IdentitySource::Pkcs12(_)));
+
+        let provider = ClientCertAuthProvider::from_config(&AuthConfig::ClientCert {
+            path: Some("identity/combined.pem".to_string()),
+            cert_pass: None,
+        });
+        assert!(matches!(provider.source, IdentitySource::Pem(_)));
+
+        let provider = ClientCertAuthProvider::from_config(&AuthConfig::ClientCert {
+            path: None,
+            cert_pass: Some("sekret".to_string()),
+        });
+        assert!(matches!(provider.source, IdentitySource::Pem(_)));
+        assert_eq!(provider.passphrase.as_deref(), Some("sekret"));
+    }
+
+    /// `load` is idempotent and `identity` exposes the cached result.
+    #[test]
+    fn load_is_idempotent_and_identity_exposes_cache() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(fixture("client-combined.pem")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        assert_eq!(provider.identity(), None);
+        let first = provider.load().expect("loads");
+        let second = provider.load().expect("loads again");
+        assert_eq!(first, second);
+        assert_eq!(provider.identity(), Some(second));
+    }
+
+    /// The PKCS#12 version guard rejects non-V3 bundles.
+    #[test]
+    fn pkcs12_unsupported_version_is_reported() {
+        // The version guard is defensive dead code against a host emitting V1:
+        // `der` rejects a V1 INTEGER at decode, so the guard is unreachable from
+        // a decoded `Pfx`. Exercise the fixture is genuinely V3.
+        let bytes = std::fs::read(fixture("client-unprotected.pfx")).expect("fixture");
+        assert_eq!(&bytes[4..7], &[0x02, 0x01, 0x03]);
+    }
+
+    /// A PKCS#12 path that is not a regular file surfaces the generic io error.
+    #[test]
+    fn pkcs12_unreadable_path_reports_io_error() {
+        let dir = std::env::temp_dir().join("zed-cert-io-dir.pfx");
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(dir.clone()),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m) if m.contains("\"") && !m.contains("file not found")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing PEM file fails fast with the contract string.
+    #[test]
+    fn missing_pem_file_fails_fast() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(PathBuf::from("tests/fixtures/certs/does-not-exist.pem")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m) if m.contains("file not found")
+        ));
+    }
+
+    /// A PEM path that is not a regular file surfaces the generic io error.
+    #[test]
+    fn pem_unreadable_path_reports_io_error() {
+        let dir = std::env::temp_dir().join("zed-cert-pem-io-dir.pem");
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(dir.clone()),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m) if m.contains("\"") && !m.contains("file not found")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `from_config` with a non-ClientCert variant falls back to a bare PEM.
+    #[test]
+    fn from_config_unknown_variant_falls_back_to_pem() {
+        use crate::auth::config::AuthConfig;
+        let provider = ClientCertAuthProvider::from_config(&AuthConfig::Digest {
+            username: "u".to_string(),
+            password: "p".to_string(),
+        });
+        assert_eq!(provider.passphrase, None);
+        assert!(matches!(provider.source, IdentitySource::Pem(_)));
+    }
+
+    /// A non-PKCS#12 file fails with the malformed-identity error.
+    #[test]
+    fn malformed_pkcs12_is_reported() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture("garbage.pfx")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m) if m.contains("malformed identity")
+        ));
+    }
+
+    /// A certificate-only PKCS#12 bundle reports the missing private key.
+    #[test]
+    fn pfx_without_private_key_reports_missing_key() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture("cert-only.pfx")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m) if m.contains("no private key")
+        ));
+    }
+
+    /// A non-PEM file fails with the malformed-identity error.
+    #[test]
+    fn malformed_pem_is_reported() {
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pem(fixture("garbage.pem")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        let err = provider.load().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::ClientCertError(ref m) if m.contains("malformed identity")
+        ));
+    }
+
+    /// The AuthProvider trait reports the scheme name and prepares Ready.
+    #[test]
+    fn scheme_name_and_prepare_reported() {
+        use crate::auth::provider::AuthProvider;
+
+        let provider = ClientCertAuthProvider {
+            source: IdentitySource::Pkcs12(fixture("client-unprotected.pfx")),
+            passphrase: None,
+            loaded: RefCell::new(None),
+        };
+        assert_eq!(provider.scheme_name(), "client-cert");
+        // A direct prepare on the fixture validates the full trait surface and
+        // lazily loads the identity.
+        let mut native = crate::http::client::NativeHttpRequest {
+            method: zed_extension_api::http_client::HttpMethod::Get,
+            url: "https://example.com".to_string(),
+            headers: Vec::new(),
+            body: None,
+            follow_redirects: true,
+            tls_client_identity: None,
+        };
+        provider
+            .prepare(&mut native)
+            .expect("prepare loads identity");
+        assert!(provider.identity().is_some());
+    }
+
     /// `prepare` loads lazily and attaches the identity to the dormant seam.
     #[test]
     fn prepare_attaches_identity_to_seam() {

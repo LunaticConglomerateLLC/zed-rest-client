@@ -273,9 +273,6 @@ impl AwsSigV4AuthProvider {
             if lower == "authorization" {
                 continue;
             }
-            if lower == "host" {
-                continue;
-            }
             header_map.push((lower.clone(), value.trim().to_string()));
             if !signed.contains(&lower) {
                 signed.push(lower);
@@ -515,5 +512,112 @@ mod tests {
         assert_eq!(scope_service_name("S3"), "s3");
         assert_eq!(scope_service_name("DYNAMODB"), "dynamodb");
         assert_eq!(scope_service_name("Execute-Api"), "execute-api");
+    }
+
+    #[test]
+    fn canonical_uri_edge_shapes() {
+        // No scheme → treated as a raw path host.
+        assert_eq!(canonical_uri("example.com/test.txt"), "/test.txt");
+        // Query-only URL still yields a root path.
+        assert_eq!(canonical_uri("https://s3.amazonaws.com?x=1"), "/");
+        // Fragment is dropped from the path.
+        assert_eq!(canonical_uri("https://example.com/a#frag"), "/a");
+    }
+
+    #[test]
+    fn canonical_query_edge_shapes() {
+        assert_eq!(canonical_query("example.com/path?a=1"), "a=1");
+        // Empty trailing value keeps its `=` (SigV4 preserves empty values).
+        assert_eq!(canonical_query("https://example.com/path?x="), "x=");
+        // Key without `=` keeps an empty value.
+        assert_eq!(canonical_query("https://example.com/path?b&a=2"), "a=2&b=");
+        // Empty query after `?` returns empty.
+        assert_eq!(canonical_query("https://example.com/path?"), "");
+        // No `?` returns empty.
+        assert_eq!(canonical_query("https://example.com/path"), "");
+    }
+
+    #[test]
+    fn host_from_url_edge_shapes() {
+        // Authority only (no path).
+        assert_eq!(host_from_url("example.com"), "example.com");
+        // No scheme with port.
+        assert_eq!(host_from_url("localhost:8080/x"), "localhost:8080");
+        // Userinfo stripped.
+        assert_eq!(host_from_url("https://user@host.com/x"), "host.com");
+    }
+
+    #[test]
+    fn signed_headers_skip_hop_by_hop_and_auth_headers() {
+        let creds = AwsCredentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: None,
+            region: "us-east-1".to_string(),
+            service: "dynamodb".to_string(),
+            source: CredentialSource::Environment,
+        };
+        let mut native = request(
+            "POST",
+            "https://dynamodb.us-east-1.amazonaws.com/",
+            zed_extension_api::http_client::HttpMethod::Post,
+        );
+        native.headers = vec![
+            ("Connection".to_string(), "keep-alive".to_string()),
+            ("User-Agent".to_string(), "curl/8".to_string()),
+            ("X-Amzn-Trace-Id".to_string(), "trace-1".to_string()),
+            ("Proxy-Authorization".to_string(), "Basic Og==".to_string()),
+            ("Authorization".to_string(), "Bearer old".to_string()),
+            (
+                "Host".to_string(),
+                "dynamodb.us-east-1.amazonaws.com".to_string(),
+            ),
+            ("X-Custom".to_string(), "kept".to_string()),
+        ];
+        let provider =
+            AwsSigV4AuthProvider::new(creds, &native, Some("20130524T000000Z".to_string()));
+        provider.prepare(&mut native).unwrap();
+        let auth = native
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        // Hop-by-hop + pre-existing Authorization are excluded from signing.
+        for excluded in [
+            "connection",
+            "user-agent",
+            "x-amzn-trace-id",
+            "proxy-authorization",
+            "authorization",
+        ] {
+            assert!(
+                !auth.contains(excluded),
+                "'{excluded}' leaked into signature: {auth}"
+            );
+        }
+        // `host` (user-supplied) and `x-custom` are signed.
+        assert!(auth.contains("host;"), "{auth}");
+        assert!(auth.contains("x-amz-date;"), "{auth}");
+        assert!(
+            auth.rsplit("SignedHeaders=")
+                .next()
+                .unwrap()
+                .contains("x-custom"),
+            "{auth}"
+        );
+    }
+
+    #[test]
+    fn method_name_maps_all_http_methods() {
+        use zed_extension_api::http_client::HttpMethod as M;
+        let native = |m: M| request("_", "https://x.example/", m);
+        assert_eq!(method_name(&native(M::Get).method), "GET");
+        assert_eq!(method_name(&native(M::Head).method), "HEAD");
+        assert_eq!(method_name(&native(M::Post).method), "POST");
+        assert_eq!(method_name(&native(M::Put).method), "PUT");
+        assert_eq!(method_name(&native(M::Delete).method), "DELETE");
+        assert_eq!(method_name(&native(M::Options).method), "OPTIONS");
+        assert_eq!(method_name(&native(M::Patch).method), "PATCH");
     }
 }
