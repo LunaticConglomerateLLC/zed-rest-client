@@ -2,6 +2,19 @@
 
 All notable changes to the zed-rest-client Zed extension.
 
+## 0.5.0 — 2026-08-06
+
+### Added
+
+- **Advanced authentication** (Feature 005) — four new native auth schemes behind the shared `AuthProvider` seam (`src/auth/`)
+  - **RFC 7616 Digest** — `@auth digest` intercepts the `WWW-Authenticate: Digest` challenge and auto-retries with `qop="auth"` + `algorithm="MD5"`, fresh cnonce and monotonic `nc` per nonce, stale-nonce re-challenge (SC-001)
+  - **Mutual TLS client certificates** — `@cert <path>` + optional `@cert-pass {{var}}`; PKCS#12 (`.pfx`/`.p12`) and PEM identities with fail-fast validation (missing file, wrong passphrase, missing private key, key/cert algorithm mismatch) carried on a dormant engine attach seam (SC-002)
+  - **AWS Signature V4** — `@aws-sign-v4 <region> <service> [profile]` signs requests for `s3`/`execute-api`/`dynamodb` (canonical request, HMAC signing-key chain, `x-amz-content-sha256` for s3, `x-amz-security-token` for session credentials); credential resolution inline → `AWS_*` env → `~/.aws/credentials` honoring `AWS_PROFILE` (SC-003)
+  - **Azure AD client credentials** — `@azure-ad <tenant> <client_id> <client_secret> [scope]` fetches an OAuth2 token and injects `Authorization: Bearer`; tokens cached in-memory keyed `(tenant, client_id)` with conservative 300s expiry default (SC-004)
+- **Credential redaction** — `CredentialRedactor` funnels every log/error emission through `***` so raw secrets never appear (SC-006)
+- **Five new error variants** — `UnsupportedDigestChallenge`, `DigestAuthFailed`, `ClientCertError`, `AwsCredentialError`, `TokenFetchError`
+- **Platform notes** — project-wide line coverage raised to 92.31% (`cargo llvm-cov --all-targets --fail-under-lines 90`), with every `src/auth/` module ≥90%
+
 ## 1.0.0 (2026-08-03)
 
 

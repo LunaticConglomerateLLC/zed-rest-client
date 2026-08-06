@@ -26,6 +26,7 @@
 
 #![deny(clippy::all)]
 
+pub mod auth;
 mod config;
 mod error_handler;
 mod executor;
@@ -40,10 +41,12 @@ use std::ops::Deref;
 use zed_extension_api as zed;
 
 // Re-export main types for external use if needed
+pub use auth::{AuthPreparation, AuthProvider, CredentialRedactor};
 pub use config::{EngineConfig, ExecutionMode, PanelConfig};
 pub use error_handler::{ExecutionError, RequestParseError};
 pub use executor::{resolve_request, RequestExecution};
 pub use http::client::NativeHttpRequest;
+pub use http::error::classify;
 pub use panel::renderer::{HttpResponseBodyKind, PanelRenderOptions};
 pub use panel::session::ResponsePanelSession;
 
@@ -131,6 +134,9 @@ struct ZedRestClientExtension {
     /// Per-file response-variable captures served as the highest-precedence
     /// resolution scope (US4 / FR-007); cleared on file close or Clear.
     response_store: std::sync::Mutex<variables::response_store::ResponseVariableStore>,
+    /// Shared Azure AD token cache (T029), keyed by `(tenant, client_id)`,
+    /// retained for the extension session so tokens survive across requests.
+    azure_token_cache: std::sync::Arc<std::sync::Mutex<auth::azure_ad::AzureTokenCache>>,
 }
 
 impl ZedRestClientExtension {
@@ -141,6 +147,9 @@ impl ZedRestClientExtension {
             response_store: std::sync::Mutex::new(
                 variables::response_store::ResponseVariableStore::new(),
             ),
+            azure_token_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                auth::azure_ad::AzureTokenCache::new(),
+            )),
         }
     }
 }
@@ -289,6 +298,7 @@ impl zed::Extension for ZedRestClientExtension {
 
                 for request in &requests {
                     let mut exec = RequestExecution::new(request.clone());
+                    exec.azure_token_cache = Some(self.azure_token_cache.clone());
                     self.panel_session.lock().unwrap().begin(request.clone());
                     let scopes = ResolutionScopes {
                         response_store: Some(store.deref()),
@@ -368,6 +378,7 @@ impl zed::Extension for ZedRestClientExtension {
                     }
                 };
                 let mut exec = RequestExecution::new(last.clone());
+                exec.azure_token_cache = Some(self.azure_token_cache.clone());
                 self.panel_session.lock().unwrap().begin(last.clone());
                 let config = self.engine_config(worktree);
                 let body_limit = config.max_body_bytes;

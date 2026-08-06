@@ -44,3 +44,27 @@ http-client.env.json
 tarpaulin-report.html
 cobertura.xml
 lcov.info
+
+# ============================================
+# Environment and Secrets
+# ============================================
+.env
+.env.local
+.env.*.local
+.git-credentials
+
+.opencode/commands
+
+.specify/extensions/linear/*
+!.specify/extensions/linear/linear-config.yml
+.specify/extensions/linear/**/*
+.specify/extensions/cache
+
+.specify/memory/*
+!.specify/memory/constitution.md
+
+.specify/*
+!.specify/*.yml
+!.specify/*.json
+.specify/**/*
+

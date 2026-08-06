@@ -92,6 +92,22 @@ User opens .http file in Zed
 
 **Current state**: `execute()` is synchronous. It first resolves `{{ ... }}` placeholders across URL → auth → headers → body via `resolve_request()`; a failed variable **blocks** dispatch (never sends). It then converts to `NativeHttpRequest` and calls `execute_native_limited()` (the `http` engine). `execution_mode == "cli"` routes to the legacy `httpyac` path (`ToolNotInstalled` if absent). Successful responses trigger response-variable capture in the caller.
 
+### `src/auth/` — Advanced Authentication Providers
+
+**Purpose**: Native implementations of the four Feature 005 authentication schemes (FR-001–FR-012). All providers implement the shared `AuthProvider` trait and are constructed by `RequestExecution::build_auth_provider()` from a resolved `AuthConfig`, so the executor routes every scheme uniformly between variable resolution and HTTP dispatch.
+
+**Key modules**:
+- `provider.rs` — `AuthProvider` trait (`scheme_name`, `prepare(&mut NativeHttpRequest)` returning `AuthPreparation::{Ready, ChallengeAwaited}`, default `handle_challenge`), `DirectiveAuthProvider` (wraps Feature 4 `build_authorization_header` for basic/bearer/none)
+- `config.rs` — `AuthConfig` enum (Digest / ClientCert / AwsSigV4 / AzureAd) parsed by `request_parser` into `HttpRequest::auth_config`
+- `redactor.rs` — `CredentialRedactor`: `is_sensitive_header`, `redact_header`, `redact_text` (`***` funnel for every emission)
+- `digest.rs` — `DigestAuthProvider` (RFC 7616, `qop="auth"` + `algorithm="MD5"`, monotonic `nc`, fresh cnonce, stale re-challenge)
+- `client_cert.rs` — `ClientCertAuthProvider` (PKCS#12 via `pkcs12`/`cms`/`pkcs8`/`pkcs5`, PEM via `pem`; fail-fast load, algorithm-consistency check, `ClientIdentity` carried on the dormant TLS seam)
+- `aws_sigv4.rs` — `AwsSigV4AuthProvider` (canonical request, string-to-sign, HMAC signing-key chain, header decoration)
+- `aws_credentials.rs` — `AwsCredentials` + resolution chain inline → `AWS_*` env → `~/.aws/credentials` INI (FR-007)
+- `azure_ad.rs` — `AzureAdAuthProvider` (client-credentials token fetch via native `http_client::fetch`, in-memory `AzureTokenCache` keyed `(tenant, client_id)`, conservative 300s expiry default)
+
+**Integration points**: `RequestExecution::build_auth_provider` matches the resolved `auth_config`; `prepare` decorates the `NativeHttpRequest` in place; Digest's `ChallengeAwaited` path runs the 401 interception/retry in `digest_handshake` (challenge detected via `WWW-Authenticate` header — the 0.1.0 host exposes no status code). The shared `AzureTokenCache` is held on `ZedRestClientExtension` (T029). Mutual-TLS attach is a documented pending capability: `NativeHttpRequest::tls_client_identity` is a dormant seam until the host exposes client-TLS configuration.
+
 ### `src/variables/` — Variables & Auth Engine
 
 **Purpose**: Resolve `{{ name }}` placeholders from scoped sources and build `Authorization` headers from `@auth` directives (FR-005–FR-012).

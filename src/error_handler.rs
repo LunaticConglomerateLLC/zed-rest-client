@@ -77,6 +77,16 @@ pub enum ExecutionError {
     InvalidDynamicArgs(String),
     /// An `@auth` directive was malformed or unsupported
     InvalidAuthDirective(String),
+    /// The server issued a Digest challenge the client cannot satisfy
+    UnsupportedDigestChallenge(String),
+    /// Digest authentication failed during challenge/response
+    DigestAuthFailed(String),
+    /// A client certificate could not be loaded or does not apply
+    ClientCertError(String),
+    /// No AWS credentials could be resolved from any source
+    AwsCredentialError(String),
+    /// An Azure AD token request failed or was rejected
+    TokenFetchError(String),
 }
 
 impl fmt::Display for ExecutionError {
@@ -136,6 +146,21 @@ impl fmt::Display for ExecutionError {
             }
             ExecutionError::InvalidAuthDirective(reason) => {
                 write!(f, "Invalid @auth directive: {}.", reason)
+            }
+            ExecutionError::UnsupportedDigestChallenge(reason) => {
+                write!(f, "Unsupported digest challenge: {}.", reason)
+            }
+            ExecutionError::DigestAuthFailed(reason) => {
+                write!(f, "Digest authentication failed: {}", reason)
+            }
+            ExecutionError::ClientCertError(reason) => {
+                write!(f, "Client certificate error: {}", reason)
+            }
+            ExecutionError::AwsCredentialError(reason) => {
+                write!(f, "AWS credential error: {}", reason)
+            }
+            ExecutionError::TokenFetchError(reason) => {
+                write!(f, "Azure AD token error: {}", reason)
             }
         }
     }

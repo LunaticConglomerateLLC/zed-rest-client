@@ -24,6 +24,16 @@ pub struct NativeHttpRequest {
     pub body: Option<Vec<u8>>,
     /// Whether the request should follow redirects (used to set redirect policy).
     pub follow_redirects: bool,
+    /// Client identity for mutual TLS, if a certificate identity has been
+    /// configured (Feature 005, US2).
+    ///
+    /// This is a **dormant attach seam** (T009 / research.md decision 3): the
+    /// host `http-request` surface in `zed_extension_api` 0.1.0 exposes no TLS
+    /// configuration (`{ method, url, headers, body, redirect-policy }`), so
+    /// this field is intentionally not plumbed into `HttpRequestBuilder` yet.
+    /// It is reserved so that `@cert` / `@cert-pass` already produce a loaded,
+    /// validated identity that attaches the moment the host exposes a TLS API.
+    pub tls_client_identity: Option<crate::auth::client_cert::ClientIdentity>,
 }
 
 impl TryFrom<&HttpRequest> for NativeHttpRequest {
@@ -57,6 +67,7 @@ impl TryFrom<&HttpRequest> for NativeHttpRequest {
             headers,
             body,
             follow_redirects: true,
+            tls_client_identity: None,
         })
     }
 }
@@ -177,6 +188,7 @@ mod tests {
             headers: vec![],
             body: None,
             follow_redirects: false,
+            tls_client_identity: None,
         };
         let converted = native.into_zed_request().unwrap();
         match converted.redirect_policy {
@@ -193,6 +205,7 @@ mod tests {
             headers: vec![],
             body: Some(b"payload".to_vec()),
             follow_redirects: true,
+            tls_client_identity: None,
         };
         let converted = native.into_zed_request().unwrap();
         match converted.redirect_policy {
